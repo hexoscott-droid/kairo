@@ -1,0 +1,6 @@
+<resources>
+    <string name="app_name">KAIRO</string>
+    <string name="hint_input">Diz algo...</string>
+    <string name="send">Enviar</string>
+    <string name="mic">Microfone</string>
+</resources>

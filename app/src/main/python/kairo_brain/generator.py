@@ -1,0 +1,110 @@
+"""KAIRO Brain - Generator v2 (app)."""
+from .contract import (
+    BrainOutput, Speak, SpeakAndAct, AskClarification, Refuse, Intention,
+)
+from .classifier import (
+    Classified, COMANDO_ANDROID, PERGUNTA_INFO, CONVERSA,
+    PESQUISA, MEMORIA_ESCRITA, MEMORIA_LEITURA, MEMORIA_ESQUECE,
+    FORA_DE_ESCOPO, CONFIRMACAO_SIM, CONFIRMACAO_NAO,
+    THRESHOLD_EXECUTE, THRESHOLD_REFUSE, THRESHOLD_DIRECT,
+)
+from . import personality as P
+from . import memory as MEM
+
+
+def generate(classified: Classified, context) -> BrainOutput:
+    intent = classified.intent
+    conf = classified.confidence
+    if conf < THRESHOLD_REFUSE:
+        return Refuse(P.REFUSE_UNKNOWN)
+    if conf < THRESHOLD_EXECUTE:
+        return AskClarification(P.CLARIFY_GENERIC)
+
+    if intent == CONFIRMACAO_SIM:
+        pending = getattr(context, "pending_intention", None)
+        if pending:
+            context.pending_intention = None
+            return SpeakAndAct(
+                text="A executar.",
+                intention=Intention(
+                    type="COMANDO_ANDROID",
+                    action=pending.get("action", ""),
+                    params={"target": pending.get("target", "")},
+                    confidence=1.0,
+                ),
+            )
+        return Speak("Nao ha nada para confirmar, Senhor.")
+
+    if intent == CONFIRMACAO_NAO:
+        if getattr(context, "pending_intention", None):
+            context.pending_intention = None
+            return Speak("Cancelado.")
+        return Speak("Nao ha nada para cancelar, Senhor.")
+
+    if intent == COMANDO_ANDROID:
+        ext = classified.extracted or {}
+        action = ext.get("action", "OPEN_APP")
+        target = ext.get("target", "")
+        if action in ("GET_TIME", "GET_DATE", "GET_BATTERY"):
+            return SpeakAndAct(
+                text="",
+                intention=Intention(
+                    type="COMANDO_ANDROID", action=action,
+                    params={}, confidence=conf,
+                ),
+            )
+        if action == "OPEN_APP":
+            ack = P.ACK_OPEN_APP.format(app=target)
+        elif action == "CLOSE_APP":
+            ack = f"A fechar {target}."
+        elif action == "CALL":
+            ack = f"A ligar a {target}."
+        else:
+            ack = P.ACK_GENERIC
+        if conf < THRESHOLD_DIRECT:
+            ack = P.with_address(ack)
+        return SpeakAndAct(
+            text=ack,
+            intention=Intention(
+                type="COMANDO_ANDROID", action=action,
+                params={"target": target}, confidence=conf, spoken_ack=ack,
+            ),
+        )
+
+    if intent == PERGUNTA_INFO:
+        return Speak("Nao tenho acesso a essa informacao, Senhor.")
+    if intent == CONVERSA:
+        return Speak("Aqui estou, Senhor.")
+    if intent == PESQUISA:
+        return Speak("Pesquisa offline ainda nao disponivel, Senhor.")
+    if intent == MEMORIA_ESCRITA:
+        fact = (classified.extracted or {}).get("fact", "")
+        if fact:
+            mem = MEM.get_memory()
+            if mem:
+                mem.add_fact(fact)
+                return Speak(P.with_address(f"Anotado: {fact}."))
+        return Speak("Anotado, Senhor.")
+    if intent == MEMORIA_LEITURA:
+        keyword = (classified.extracted or {}).get("keyword")
+        mem = MEM.get_memory()
+        if not mem:
+            return Speak("Nao consigo aceder a memoria, Senhor.")
+        facts = mem.search_facts(keyword)
+        if facts:
+            return Speak(P.with_address(f"Lembro-me: {facts[-1]}."))
+        return Speak("Nao me lembro de nada sobre isso, Senhor.")
+    if intent == MEMORIA_ESQUECE:
+        keyword = (classified.extracted or {}).get("keyword")
+        mem = MEM.get_memory()
+        if not mem:
+            return Speak("Nao consigo aceder a memoria, Senhor.")
+        n = mem.delete_facts(keyword)
+        if n == 0:
+            return Speak("Nao tinha nada guardado sobre isso, Senhor.")
+        if keyword:
+            return Speak(P.with_address(f"Esquecido: {keyword}."))
+        return Speak(P.with_address(f"Esquecidos {n} factos."))
+    if intent == FORA_DE_ESCOPO:
+        return Refuse(P.REFUSE_OUT_OF_SCOPE)
+    return AskClarification(P.CLARIFY_GENERIC)
