@@ -1,9 +1,18 @@
 <resources>
     <string name="app_name">KAIRO</string>
-    <string name="hint_input">Diz algo...</string>
+    <string name="hint_input">Escreva uma mensagem ou comando...</string>
     <string name="send">Enviar</string>
     <string name="mic">Microfone</string>
     <string name="vps">VPS</string>
+    <string name="accessibility">Acessibilidade</string>
+    <string name="repeat">Repetir</string>
+    <string name="interrupt">Interromper</string>
+    <string name="session_start">Iniciar sessão</string>
+    <string name="session_end">Terminar sessão</string>
+    <string name="status_ready">Pronto</string>
+    <string name="orb_description">Núcleo de inteligência KAIRO</string>
+    <string name="history_empty">Toque em Iniciar sessão e fale. Ou escreva uma mensagem.</string>
+
     <string name="api_not_configured">VPS: nao configurada</string>
     <string name="api_not_paired">VPS: configurada, sem emparelhamento</string>
     <string name="api_checking">VPS: a verificar...</string>
@@ -13,8 +22,33 @@
     <string name="api_offline">VPS: sem ligacao</string>
     <string name="api_pair_failed">VPS: falha ao ligar</string>
     <string name="api_dialog_title">Ligacao a VPS</string>
-    <string name="api_url_hint">https://api.exemplo.mz</string>
-    <string name="api_key_hint">Chave de registo</string>
+    <string name="api_dialog_help">Use a URL HTTPS da VPS. Indique o token Bearer da API ou, na API /api/v1, a chave de registo do dispositivo.</string>
+    <string name="api_url_hint">URL HTTPS da VPS</string>
+    <string name="api_key_hint">Token Bearer ou chave de registo</string>
     <string name="api_url_required">Indique a URL HTTPS</string>
+    <string name="api_https_required">A URL tem de comecar por https://</string>
     <string name="connect">Ligar</string>
+
+    <string name="a11y_status_off">Acessibilidade: inativa | Notificacoes: inativo</string>
+    <string name="a11y_status_format">Acessibilidade: %1$s | Notificacoes: %2$s</string>
+    <string name="a11y_service_label">KAIRO - leitura do ecra</string>
+    <string name="a11y_service_summary">Permite ao KAIRO ler o ecra e navegar quando pedir.</string>
+    <string name="a11y_service_description">Le apenas a arvore de acessibilidade da janela aberta. Nao le campos de senha nem codigos. Usa o contexto so quando o utilizador pede.</string>
+    <string name="notif_service_label">KAIRO - notificacoes</string>
+    <string name="open_accessibility_settings">Leitura do ecra</string>
+    <string name="open_notification_settings">Notificacoes</string>
+    <string name="contacts_permission_needed">Permissao de contactos necessaria para encontrar o destinatario.</string>
+
+    <string name="thinking">A pensar...</string>
+    <string name="busy_wait">Aguarde. Ja existe um pedido em curso.</string>
+    <string name="not_understood">Nao consegui perceber, Senhor.</string>
+    <string name="cancelling">A cancelar pedido...</string>
+    <string name="reconnecting">Ligacao recuperada. A retomar o pedido...</string>
+    <string name="connection_restored_reply">Ligacao recuperada. Resposta recebida.</string>
+    <string name="nothing_to_repeat">Ainda nao ha resposta para repetir.</string>
+
+    <string name="ai_not_configured_reply">A IA ainda nao esta ligada. Configure a VPS no botao VPS. Os comandos locais continuam a funcionar.</string>
+    <string name="ai_offline_queued">Sem ligacao a Internet. A IA da VPS esta temporariamente indisponivel. Os comandos locais continuam a funcionar. Vou retomar o pedido quando a ligacao voltar.</string>
+    <string name="ai_unauthorized_reply">Token invalido ou expirado. Ligue novamente a VPS no botao VPS.</string>
+    <string name="ai_unavailable_reply">A IA da VPS esta temporariamente indisponivel. Tente novamente dentro de momentos.</string>
 </resources>

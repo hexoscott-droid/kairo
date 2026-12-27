@@ -1,4 +1,29 @@
 <resources>
-    <style name="Theme.KAIRO" parent="Theme.Material3.DayNight.NoActionBar">
+    <style name="Theme.KAIRO" parent="Theme.Material3.Dark.NoActionBar">
+        <item name="android:windowBackground">@color/kairo_bg</item>
+        <item name="colorPrimary">@color/kairo_cyan</item>
+        <item name="colorSecondary">@color/kairo_violet</item>
+        <item name="android:statusBarColor">@color/kairo_bg</item>
+        <item name="android:navigationBarColor">@color/kairo_bg</item>
+        <item name="android:windowLightStatusBar">false</item>
+    </style>
+
+    <style name="KairoButton" parent="Widget.Material3.Button">
+        <item name="cornerRadius">16dp</item>
+        <item name="backgroundTint">@color/kairo_button</item>
+        <item name="android:textColor">@color/kairo_text</item>
+        <item name="strokeColor">@color/kairo_stroke</item>
+        <item name="strokeWidth">1dp</item>
+        <item name="android:insetTop">0dp</item>
+        <item name="android:insetBottom">0dp</item>
+        <item name="android:textSize">12sp</item>
+        <item name="android:paddingStart">6dp</item>
+        <item name="android:paddingEnd">6dp</item>
+    </style>
+
+    <style name="KairoButtonAccent" parent="KairoButton">
+        <item name="backgroundTint">@color/kairo_button_accent</item>
+        <item name="strokeColor">@color/kairo_cyan</item>
+        <item name="android:textStyle">bold</item>
     </style>
 </resources>

@@ -1,10 +1,19 @@
 package com.kairo.android.api
 
+enum class ApiMode {
+    /** API indicada na VPS: GET /health e POST /api/chat com Bearer token. */
+    SIMPLE,
+    /** API privada da FASE 1: /api/v1/... com registo de dispositivo. */
+    V1
+}
+
 data class ServerHealth(
     val status: String,
     val ollamaReachable: Boolean,
     val modelAvailable: Boolean,
-    val model: String
+    val model: String,
+    val mode: ApiMode = ApiMode.V1,
+    val aiAvailable: Boolean = ollamaReachable && modelAvailable
 )
 
 data class DeviceRegistration(
@@ -23,10 +32,16 @@ data class DeviceValidation(
     val token: String?
 )
 
+data class ChatMessage(
+    val role: String,
+    val content: String
+)
+
 data class ChatReply(
     val reply: String,
     val model: String,
-    val conversationId: String
+    val conversationId: String,
+    val done: Boolean = true
 )
 
 data class IntentResult(

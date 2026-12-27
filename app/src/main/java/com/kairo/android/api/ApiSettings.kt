@@ -25,8 +25,22 @@ class ApiSettings(context: Context) {
         prefs.edit().remove(KEY_BASE_URL).apply()
     }
 
+    fun mode(): ApiMode {
+        val saved = prefs.getString(KEY_MODE, null)
+        return if (saved == ApiMode.SIMPLE.name) ApiMode.SIMPLE else ApiMode.V1
+    }
+
+    fun saveMode(mode: ApiMode) {
+        prefs.edit().putString(KEY_MODE, mode.name).apply()
+    }
+
+    fun clearMode() {
+        prefs.edit().remove(KEY_MODE).apply()
+    }
+
     companion object {
         private const val PREFS = "kairo_api_settings"
         private const val KEY_BASE_URL = "base_url"
+        private const val KEY_MODE = "api_mode"
     }
 }

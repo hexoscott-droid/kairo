@@ -10,12 +10,15 @@ from . import memory as MEM
 class Pipeline:
     def __init__(self):
         self.context = Context()
+        self.last_intent = ""
 
     def handle(self, text: str) -> BrainOutput:
         text = text.strip()
         if not text:
+            self.last_intent = ""
             return Refuse(P.REFUSE_UNKNOWN)
         classified = classify(text, self.context)
+        self.last_intent = classified.intent
         output = generate(classified, self.context)
         if hasattr(output, "text") and not P.speakable(output.text):
             output = Speak(P.REFUSE_UNKNOWN)
@@ -26,7 +29,7 @@ class Pipeline:
         if hasattr(output, "intention"):
             i = output.intention
             target = (i.params or {}).get("target", "")
-            if target and i.action in ("OPEN_APP", "CLOSE_APP", "CALL"):
+            if target and i.action in ("OPEN_APP", "CLOSE_APP", "CALL", "PREPARE_MESSAGE"):
                 self.context.last_target = target
         self.context.add("user", text)
         if hasattr(output, "text") and output.text:
@@ -57,8 +60,17 @@ def handle_for_android(text: str, files_dir=None) -> dict:
             break
     action = ""
     target = ""
+    message = ""
     if hasattr(out, "intention"):
         i = out.intention
         action = i.action or ""
         target = (i.params.get("target", "") or "") if i.params else ""
-    return {"kind": kind, "text": text_val, "action": action, "target": target}
+        message = (i.params.get("message", "") or "") if i.params else ""
+    return {
+        "kind": kind,
+        "text": text_val,
+        "action": action,
+        "target": target,
+        "message": message,
+        "intent": _PIPELINE.last_intent,
+    }

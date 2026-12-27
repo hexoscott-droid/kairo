@@ -10,17 +10,22 @@ import android.speech.SpeechRecognizer
 import android.util.Log
 
 class SpeechRecognizerManager(private val context: Context) {
+    private data class Callbacks(
+        val onResult: (String) -> Unit,
+        val onError: (Int, String) -> Unit,
+        val onPartial: (String) -> Unit
+    )
+
     private var recognizer: SpeechRecognizer? = null
     private var isListening = false
     private var useOnDevice = false
     private var fallbackAttempted = false
-    private var onResult: ((String) -> Unit)? = null
-    private var onError: ((String) -> Unit)? = null
-    private var onPartial: ((String) -> Unit)? = null
+    private var callbacks: Callbacks? = null
 
     private fun createRecognizer(onDevice: Boolean): SpeechRecognizer {
         return if (onDevice && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
-            SpeechRecognizer.isOnDeviceRecognitionAvailable(context)) {
+            SpeechRecognizer.isOnDeviceRecognitionAvailable(context)
+        ) {
             Log.d("KAIRO-STT", "A usar reconhecedor ON-DEVICE")
             SpeechRecognizer.createOnDeviceSpeechRecognizer(context)
         } else {
@@ -50,34 +55,54 @@ class SpeechRecognizerManager(private val context: Context) {
                 isListening = false
                 val msg = errorMessage(error)
                 Log.e("KAIRO-STT", "Erro: $msg (codigo $error)")
+                val current = callbacks ?: return
 
                 if (currentOnDevice && !fallbackAttempted &&
-                    (error == 12 || error == 13)) {
+                    (error == 12 || error == 13)
+                ) {
                     fallbackAttempted = true
                     Log.d("KAIRO-STT", "Fallback para reconhecedor padrao")
-                    destroy()
-                    startListening(onResult!!, onError!!, onPartial!!)
+                    recognizer?.destroy()
+                    recognizer = null
+                    useOnDevice = false
+                    callbacks = current
+                    startWithCurrentCallbacks()
                     return
                 }
 
-                onError?.invoke("$msg (codigo $error)")
+                if (error == SpeechRecognizer.ERROR_CLIENT ||
+                    error == SpeechRecognizer.ERROR_RECOGNIZER_BUSY
+                ) {
+                    recognizer?.cancel()
+                    recognizer?.destroy()
+                    recognizer = null
+                }
+
+                callbacks = null
+                current.onError.invoke(error, msg)
             }
+
             override fun onResults(results: Bundle?) {
                 isListening = false
+                val current = callbacks ?: return
+                callbacks = null
                 val candidates = results
                     ?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
                     ?: arrayListOf()
                 Log.d("KAIRO-STT", "Resultados: $candidates")
                 val text = candidates.firstOrNull() ?: ""
-                if (text.isNotBlank()) onResult?.invoke(text)
-                else onError?.invoke("sem resultado")
+                if (text.isNotBlank()) current.onResult.invoke(text)
+                else current.onError.invoke(SpeechRecognizer.ERROR_NO_MATCH, "sem resultado")
             }
+
             override fun onPartialResults(partialResults: Bundle?) {
+                val current = callbacks ?: return
                 val partial = partialResults
                     ?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
                     ?.firstOrNull()
-                if (!partial.isNullOrBlank()) onPartial?.invoke(partial)
+                if (!partial.isNullOrBlank()) current.onPartial.invoke(partial)
             }
+
             override fun onEvent(eventType: Int, params: Bundle?) {}
         })
     }
@@ -86,16 +111,18 @@ class SpeechRecognizerManager(private val context: Context) {
 
     fun startListening(
         onResult: (String) -> Unit,
-        onError: (String) -> Unit,
+        onError: (Int, String) -> Unit,
         onPartial: (String) -> Unit = {}
     ) {
         if (isListening) return
+        callbacks = Callbacks(onResult, onError, onPartial)
         ensureRecognizer()
-        this.onResult = onResult
-        this.onError = onError
-        this.onPartial = onPartial
-        isListening = true
+        startWithCurrentCallbacks()
+    }
 
+    private fun startWithCurrentCallbacks() {
+        val current = callbacks ?: return
+        isListening = true
         val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
             putExtra(
                 RecognizerIntent.EXTRA_LANGUAGE_MODEL,
@@ -105,24 +132,43 @@ class SpeechRecognizerManager(private val context: Context) {
             putExtra(RecognizerIntent.EXTRA_LANGUAGE_PREFERENCE, "pt-PT")
             putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
             putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 5)
+            putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 1200L)
+            putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, 800L)
+            putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_MINIMUM_LENGTH_MILLIS, 800L)
             if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) {
                 putExtra(RecognizerIntent.EXTRA_PREFER_OFFLINE, true)
             }
         }
-        recognizer?.startListening(intent)
+        try {
+            recognizer?.startListening(intent)
+        } catch (e: Exception) {
+            isListening = false
+            callbacks = null
+            current.onError(SpeechRecognizer.ERROR_CLIENT, "nao consegui iniciar o microfone")
+        }
     }
 
-    fun stopListening() {
+    /** Stop and ignore any pending callback from the current recognition. */
+    fun cancel() {
+        callbacks = null
         if (isListening) {
-            recognizer?.stopListening()
+            try {
+                recognizer?.cancel()
+            } catch (_: Exception) {
+                // Recognizer already stopped.
+            }
             isListening = false
         }
     }
 
     fun destroy() {
-        recognizer?.destroy()
+        cancel()
+        try {
+            recognizer?.destroy()
+        } catch (_: Exception) {
+            // Ignore.
+        }
         recognizer = null
-        isListening = false
     }
 
     private fun errorMessage(error: Int): String = when (error) {

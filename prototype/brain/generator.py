@@ -1,12 +1,4 @@
-"""
-KAIRO Brain - Generator v2
-Version: 2.0
-
-Additions:
-- Handle GET_TIME / GET_DATE / GET_BATTERY (Kotlin speaks real answer)
-- Handle MEMORIA_ESQUECE
-- Handle CONFIRMACAO_SIM / NAO
-"""
+"""KAIRO Brain - Generator v2 (app)."""
 from .contract import (
     BrainOutput, Speak, SpeakAndAct, AskClarification, Refuse, Intention,
 )
@@ -23,14 +15,11 @@ from . import memory as MEM
 def generate(classified: Classified, context) -> BrainOutput:
     intent = classified.intent
     conf = classified.confidence
-
     if conf < THRESHOLD_REFUSE:
         return Refuse(P.REFUSE_UNKNOWN)
-
     if conf < THRESHOLD_EXECUTE:
         return AskClarification(P.CLARIFY_GENERIC)
 
-    # Confirmations
     if intent == CONFIRMACAO_SIM:
         pending = getattr(context, "pending_intention", None)
         if pending:
@@ -52,57 +41,52 @@ def generate(classified: Classified, context) -> BrainOutput:
             return Speak("Cancelado.")
         return Speak("Nao ha nada para cancelar, Senhor.")
 
-    # Android commands
     if intent == COMANDO_ANDROID:
         ext = classified.extracted or {}
         action = ext.get("action", "OPEN_APP")
         target = ext.get("target", "")
-
-        # Query actions (Kotlin speaks the real answer)
-        if action in ("GET_TIME", "GET_DATE", "GET_BATTERY"):
+        if action in (
+            "GET_TIME", "GET_DATE", "GET_BATTERY", "READ_SCREEN",
+            "READ_NOTIFICATIONS", "GO_BACK", "GO_HOME",
+        ):
             return SpeakAndAct(
                 text="",
                 intention=Intention(
-                    type="COMANDO_ANDROID",
-                    action=action,
-                    params={},
-                    confidence=conf,
+                    type="COMANDO_ANDROID", action=action,
+                    params={}, confidence=conf,
                 ),
             )
-
-        # External actions
+        params = {"target": target}
+        if action == "PREPARE_MESSAGE":
+            params["message"] = ext.get("message", "")
         if action == "OPEN_APP":
             ack = P.ACK_OPEN_APP.format(app=target)
         elif action == "CLOSE_APP":
             ack = f"A fechar {target}."
         elif action == "CALL":
             ack = f"A ligar a {target}."
+        elif action == "PREPARE_MESSAGE":
+            ack = f"A preparar mensagem para {target}."
+        elif action == "SET_ALARM":
+            ack = f"A preparar alarme para as {target}."
         else:
             ack = P.ACK_GENERIC
-
         if conf < THRESHOLD_DIRECT:
             ack = P.with_address(ack)
-
         return SpeakAndAct(
             text=ack,
             intention=Intention(
-                type="COMANDO_ANDROID",
-                action=action,
-                params={"target": target},
-                confidence=conf,
-                spoken_ack=ack,
+                type="COMANDO_ANDROID", action=action,
+                params=params, confidence=conf, spoken_ack=ack,
             ),
         )
 
     if intent == PERGUNTA_INFO:
         return Speak("Nao tenho acesso a essa informacao, Senhor.")
-
     if intent == CONVERSA:
         return Speak("Aqui estou, Senhor.")
-
     if intent == PESQUISA:
         return Speak("Pesquisa offline ainda nao disponivel, Senhor.")
-
     if intent == MEMORIA_ESCRITA:
         fact = (classified.extracted or {}).get("fact", "")
         if fact:
@@ -111,7 +95,6 @@ def generate(classified: Classified, context) -> BrainOutput:
                 mem.add_fact(fact)
                 return Speak(P.with_address(f"Anotado: {fact}."))
         return Speak("Anotado, Senhor.")
-
     if intent == MEMORIA_LEITURA:
         keyword = (classified.extracted or {}).get("keyword")
         mem = MEM.get_memory()
@@ -121,7 +104,6 @@ def generate(classified: Classified, context) -> BrainOutput:
         if facts:
             return Speak(P.with_address(f"Lembro-me: {facts[-1]}."))
         return Speak("Nao me lembro de nada sobre isso, Senhor.")
-
     if intent == MEMORIA_ESQUECE:
         keyword = (classified.extracted or {}).get("keyword")
         mem = MEM.get_memory()
@@ -134,8 +116,6 @@ def generate(classified: Classified, context) -> BrainOutput:
         if clear_all:
             return Speak(P.with_address(f"Esquecidos {n} factos."))
         return Speak(P.with_address(f"Esquecido: {keyword}."))
-
     if intent == FORA_DE_ESCOPO:
         return Refuse(P.REFUSE_OUT_OF_SCOPE)
-
     return AskClarification(P.CLARIFY_GENERIC)

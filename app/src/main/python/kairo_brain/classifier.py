@@ -12,6 +12,7 @@ Major improvements over v1.3:
 - Better confidence scoring
 """
 import re
+import unicodedata
 from dataclasses import dataclass
 from typing import Optional
 
@@ -70,6 +71,51 @@ _READ_MEM_RES = [
     re.compile(r"^lembras[- ]te\s+(?:de|do|da|sobre|acerca\s+de)\s+(.+)$"),
 ]
 _INTERROGATIVE = re.compile(r"^(?:do|o|a|os|as)\s+que\b")
+
+# v3 local commands. Matching uses accent-free text so voice output works.
+_SCREEN_RES = [
+    re.compile(r"^(?:le|ler|leia|le-me)\s+(?:o\s+)?ecra(?:\s+(?:atual|actual))?$"),
+    re.compile(r"^(?:o\s+que|que)\s+(?:esta|se\s+passa)\s+(?:no|neste)\s+ecra$"),
+    re.compile(r"^(?:onde\s+estou|descreve(?:-me)?\s+o\s+ecra|le-me\s+o\s+ecra)$"),
+    re.compile(r"^(?:o\s+que\s+tenho\s+no\s+ecra|o\s+que\s+ves\s+no\s+ecra)$"),
+]
+_NOTIF_RES = [
+    re.compile(r"^(?:le|ler|leia|le-me)\s+(?:as\s+)?notificacoes$"),
+    re.compile(r"^(?:tenho|ha|que|quantas)\s+notificacoes(?:\s+novas)?(?:\s+tenho)?$"),
+    re.compile(r"^(?:ler|mostra|mostrar)\s+(?:as\s+)?notificacoes$"),
+]
+_GO_BACK_RE = re.compile(r"^(?:volta|voltar|volta\s+atras|recua|recuar|botao\s+voltar)$")
+_GO_HOME_RE = re.compile(
+    r"^(?:(?:vai|ir|volta|voltar)\s+(?:para\s+)?(?:o\s+)?(?:inicio|home|ecra\s+principal)|"
+    r"inicio|home|ecra\s+principal)$"
+)
+_MSG_PREP_RE = re.compile(
+    r"^(?:prepara(?:r)?|prepara-me|escreve(?:r)?|envia(?:r)?|manda(?:r)?)\s+"
+    r"(?:uma\s+|um\s+)?(?:mensagem|sms)\s+"
+    r"(?:(?:para|ao|a|pro|pra)\s+(?:o\s+|a\s+)?)?(.+)$"
+)
+_CALL_PREP_RE = re.compile(
+    r"^(?:prepara(?:r)?|prepara-me)\s+(?:uma\s+)?chamada\s+"
+    r"(?:para|ao|a|pro|pra)\s+(?:o\s+|a\s+)?(.+)$"
+)
+_ALARM_RE = re.compile(
+    r"^(?:cria(?:r)?|cria-me|poe(?:r)?|define(?:r)?|marca(?:r)?|acorda-me)\s+"
+    r"(?:um\s+)?(?:alarme\s+)?(?:para\s+)?(?:as\s+)?(\d{1,2})(?:[:h](\d{1,2}))?$"
+)
+
+
+def _normalize_command(text):
+    decomposed = unicodedata.normalize("NFD", text.strip().lower())
+    plain = "".join(c for c in decomposed if unicodedata.category(c) != "Mn")
+    return re.sub(r"\s+", " ", plain)
+
+
+def _split_message_body(body):
+    for sep in (" a dizer ", " dizendo ", " com o texto ", ":"):
+        idx = body.find(sep)
+        if idx != -1:
+            return body[:idx].strip(), body[idx + len(sep):].strip()
+    return body.strip(), ""
 
 
 def _lev(a, b):
@@ -152,13 +198,56 @@ def classify(text, context=None):
             if r:
                 return r
 
+    plain = _normalize_command(t)
+
     # 2. Info queries (device)
-    if _BATT_RE.search(t):
+    if _BATT_RE.search(plain):
         return Classified(COMANDO_ANDROID, 0.95, text, {"action": "GET_BATTERY", "target": ""})
-    if _TIME_RE.search(t):
+    if _TIME_RE.search(plain) or re.match(
+        r"^(?:consulta(?:r)?|diz-me|diz)\s+(?:as\s+)?horas$", plain
+    ):
         return Classified(COMANDO_ANDROID, 0.95, text, {"action": "GET_TIME", "target": ""})
-    if _DATE_RE.search(t):
+    if _DATE_RE.search(plain):
         return Classified(COMANDO_ANDROID, 0.95, text, {"action": "GET_DATE", "target": ""})
+
+    # 3. Accent-free local commands (v3). Checked before app opening so that
+    # "vai para o inicio" is navigation, not an attempt to open an app.
+    if any(p.match(plain) for p in _SCREEN_RES):
+        return Classified(COMANDO_ANDROID, 0.95, text, {"action": "READ_SCREEN", "target": ""})
+    if any(p.match(plain) for p in _NOTIF_RES):
+        return Classified(COMANDO_ANDROID, 0.95, text, {"action": "READ_NOTIFICATIONS", "target": ""})
+    if _GO_BACK_RE.match(plain):
+        return Classified(COMANDO_ANDROID, 0.95, text, {"action": "GO_BACK", "target": ""})
+    if _GO_HOME_RE.match(plain):
+        return Classified(COMANDO_ANDROID, 0.95, text, {"action": "GO_HOME", "target": ""})
+
+    m = _CALL_PREP_RE.match(plain)
+    if m:
+        target = _strip_artigos(m.group(1).strip())
+        if target:
+            return Classified(COMANDO_ANDROID, 0.90, text, {"action": "CALL", "target": target})
+
+    m = _MSG_PREP_RE.match(plain)
+    if m:
+        body = m.group(1).strip()
+        recipient, message = _split_message_body(body)
+        recipient = _strip_artigos(recipient)
+        if recipient:
+            return Classified(COMANDO_ANDROID, 0.92, text, {
+                "action": "PREPARE_MESSAGE",
+                "target": recipient,
+                "message": message,
+            })
+
+    m = _ALARM_RE.match(plain)
+    if m:
+        hour = int(m.group(1))
+        minute = int(m.group(2)) if m.group(2) else 0
+        if 0 <= hour <= 23 and 0 <= minute <= 59:
+            return Classified(COMANDO_ANDROID, 0.92, text, {
+                "action": "SET_ALARM",
+                "target": "%02d:%02d" % (hour, minute),
+            })
 
     # 3. Commands
     target = _try_verbs(t, ABRIR_FRASES, ABRIR_VERBOS)

@@ -1,0 +1,287 @@
+package com.kairo.android.api
+
+import org.json.JSONObject
+import org.junit.After
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertTrue
+import org.junit.Before
+import org.junit.BeforeClass
+import org.junit.Test
+import java.io.InputStream
+import java.net.InetAddress
+import java.net.SocketException
+import java.security.KeyStore
+import javax.net.ssl.HttpsURLConnection
+import javax.net.ssl.KeyManagerFactory
+import javax.net.ssl.SSLContext
+import javax.net.ssl.SSLServerSocket
+import javax.net.ssl.TrustManagerFactory
+
+/**
+ * HTTPS integration test for the client against a local fake of the VPS API:
+ * GET /health and POST /api/chat with Bearer token. It uses a test-only
+ * self-signed certificate trusted explicitly by the test; production code
+ * still uses the phone's normal certificate validation.
+ */
+class KairoApiClientHttpTest {
+    private lateinit var serverSocket: SSLServerSocket
+    private lateinit var serverThread: Thread
+    private lateinit var baseUrl: String
+
+    @Volatile
+    private var lastAuth: String? = null
+
+    @Volatile
+    private var lastBody: String? = null
+
+    @Volatile
+    private var lastRequestId: String? = null
+
+    @Volatile
+    private var lastContentType: String? = null
+
+    @Before
+    fun setUp() {
+        serverSocket = TEST_SSL.serverSocketFactory.createServerSocket(
+            0, 50, InetAddress.getByName("127.0.0.1")
+        ) as SSLServerSocket
+        baseUrl = "https://127.0.0.1:${serverSocket.localPort}"
+        serverThread = Thread {
+            while (!serverSocket.isClosed) {
+                try {
+                    val socket = serverSocket.accept()
+                    socket.use { handleClient(it) }
+                } catch (e: SocketException) {
+                    // Server socket closed at the end of the test.
+                } catch (e: Exception) {
+                    // A failed test request is reported by the client side.
+                }
+            }
+        }.apply {
+            isDaemon = true
+            start()
+        }
+    }
+
+    @After
+    fun tearDown() {
+        try {
+            serverSocket.close()
+        } catch (_: Exception) {
+            // Already closed.
+        }
+    }
+
+    private fun handleClient(socket: java.net.Socket) {
+        val input = socket.getInputStream().buffered()
+        val output = socket.getOutputStream()
+        val requestLine = readLine(input) ?: return
+        val parts = requestLine.split(" ")
+        if (parts.size < 2) return
+        val method = parts[0]
+        val path = parts[1]
+        val headers = HashMap<String, String>()
+        while (true) {
+            val line = readLine(input) ?: break
+            if (line.isEmpty()) break
+            val idx = line.indexOf(':')
+            if (idx > 0) {
+                headers[line.substring(0, idx).trim().lowercase()] =
+                    line.substring(idx + 1).trim()
+            }
+        }
+        val length = headers["content-length"]?.toIntOrNull() ?: 0
+        val bodyBytes = ByteArray(length)
+        var read = 0
+        while (read < length) {
+            val n = input.read(bodyBytes, read, length - read)
+            if (n < 0) break
+            read += n
+        }
+        val body = String(bodyBytes, 0, read, Charsets.UTF_8)
+
+        val (status, response) = when {
+            method == "GET" && path == "/health" -> Pair(
+                200,
+                JSONObject().apply {
+                    put("status", "ok")
+                    put("model", "gemma3:4b")
+                }.toString()
+            )
+            method == "POST" && path == "/api/chat" -> handleChat(headers, body)
+            else -> Pair(404, JSONObject().put("error", "nao encontrado").toString())
+        }
+        val raw = response.toByteArray(Charsets.UTF_8)
+        val reason = when (status) {
+            200 -> "OK"
+            401 -> "Unauthorized"
+            404 -> "Not Found"
+            else -> "Error"
+        }
+        val header = "HTTP/1.1 $status $reason\r\n" +
+            "Content-Type: application/json; charset=utf-8\r\n" +
+            "Content-Length: ${raw.size}\r\n" +
+            "Connection: close\r\n\r\n"
+        output.write(header.toByteArray(Charsets.UTF_8))
+        output.write(raw)
+        output.flush()
+    }
+
+    private fun handleChat(
+        headers: Map<String, String>,
+        body: String
+    ): Pair<Int, String> {
+        lastAuth = headers["authorization"]
+        lastRequestId = headers["x-request-id"]
+        lastContentType = headers["content-type"]
+        lastBody = body
+        if (lastAuth != "Bearer token-de-teste") {
+            return Pair(401, JSONObject().put("error", "Token invalido").toString())
+        }
+        val messages = JSONObject(body).optJSONArray("messages")
+        val lastMessage = if (messages != null && messages.length() > 0) {
+            messages.getJSONObject(messages.length() - 1).optString("content")
+        } else {
+            ""
+        }
+        return Pair(
+            200,
+            JSONObject().apply {
+                put("reply", "Resposta a: $lastMessage")
+                put("model", "gemma3:4b")
+                put("done", true)
+            }.toString()
+        )
+    }
+
+    private fun readLine(input: InputStream): String? {
+        val builder = StringBuilder()
+        while (true) {
+            val b = input.read()
+            if (b == -1) return if (builder.isEmpty()) null else builder.toString()
+            if (b == '\n'.code) {
+                if (builder.isNotEmpty() && builder.last() == '\r') {
+                    builder.setLength(builder.length - 1)
+                }
+                return builder.toString()
+            }
+            builder.append(b.toChar())
+        }
+    }
+
+    @Test
+    fun healthAndChatFollowTheSimpleApiContract() {
+        val client = KairoApiClient(
+            baseUrl = baseUrl,
+            mode = ApiMode.SIMPLE,
+            tokenProvider = { "token-de-teste" }
+        )
+        assertEquals(ApiMode.SIMPLE, client.detectMode())
+        val health = client.health()
+        assertTrue(health.aiAvailable)
+        assertEquals("gemma3:4b", health.model)
+
+        val messages = listOf(
+            ChatMessage("user", "Ola KAIRO"),
+            ChatMessage("assistant", "Ola, Senhor."),
+            ChatMessage("user", "Que horas sao?")
+        )
+        val reply = client.simpleChat(messages, requestId = "pedido-001")
+        assertEquals("Resposta a: Que horas sao?", reply.reply)
+        assertEquals("gemma3:4b", reply.model)
+        assertTrue(reply.done)
+
+        assertEquals("Bearer token-de-teste", lastAuth)
+        assertEquals("pedido-001", lastRequestId)
+        assertNotNull(lastContentType)
+        assertTrue(lastContentType!!.startsWith("application/json"))
+        val sent = JSONObject(lastBody ?: "{}").getJSONArray("messages")
+        assertEquals(3, sent.length())
+        assertEquals("user", sent.getJSONObject(0).getString("role"))
+        assertEquals("Ola KAIRO", sent.getJSONObject(0).getString("content"))
+        assertEquals("assistant", sent.getJSONObject(1).getString("role"))
+        assertEquals("user", sent.getJSONObject(2).getString("role"))
+    }
+
+    @Test
+    fun secondTurnKeepsConversationHistory() {
+        val client = KairoApiClient(
+            baseUrl = baseUrl,
+            mode = ApiMode.SIMPLE,
+            tokenProvider = { "token-de-teste" }
+        )
+        val first = listOf(ChatMessage("user", "Ola"))
+        val firstReply = client.simpleChat(first, requestId = "turno-1")
+        assertEquals("Resposta a: Ola", firstReply.reply)
+
+        val second = first + listOf(
+            ChatMessage("assistant", firstReply.reply),
+            ChatMessage("user", "Lembras-te?")
+        )
+        val secondReply = client.simpleChat(second, requestId = "turno-2")
+        assertEquals("Resposta a: Lembras-te?", secondReply.reply)
+        assertEquals("turno-2", lastRequestId)
+        val sent = JSONObject(lastBody ?: "{}").getJSONArray("messages")
+        assertEquals(3, sent.length())
+        assertEquals("assistant", sent.getJSONObject(1).getString("role"))
+        assertEquals(firstReply.reply, sent.getJSONObject(1).getString("content"))
+    }
+
+    @Test
+    fun wrongTokenReturnsHttp401() {
+        val client = KairoApiClient(
+            baseUrl = baseUrl,
+            mode = ApiMode.SIMPLE,
+            tokenProvider = { "token-errado" }
+        )
+        val error = try {
+            client.simpleChat(listOf(ChatMessage("user", "ola")))
+            null
+        } catch (e: KairoApiException) {
+            e
+        }
+        assertNotNull(error)
+        assertEquals(401, error!!.httpStatus)
+        assertEquals("Token invalido", error.message)
+    }
+
+    @Test
+    fun plainHttpIsRejectedBeforeAnyConnection() {
+        assertFalse(KairoApiClient.isSecureBaseUrl("http://127.0.0.1:3080"))
+        val error = try {
+            KairoApiClient("http://127.0.0.1:3080", ApiMode.SIMPLE)
+            null
+        } catch (e: IllegalArgumentException) {
+            e
+        }
+        assertNotNull(error)
+    }
+
+    companion object {
+        private lateinit var TEST_SSL: SSLContext
+
+        @BeforeClass
+        @JvmStatic
+        fun setUpTls() {
+            val password = "changeit".toCharArray()
+            val keyStore = KeyStore.getInstance("PKCS12")
+            KairoApiClientHttpTest::class.java.classLoader
+                ?.getResourceAsStream("kairo_test.p12")
+                ?.use { keyStore.load(it, password) }
+                ?: throw IllegalStateException("kairo_test.p12 em falta")
+            val keyManagers = KeyManagerFactory.getInstance(
+                KeyManagerFactory.getDefaultAlgorithm()
+            ).apply { init(keyStore, password) }
+            val trustManagers = TrustManagerFactory.getInstance(
+                TrustManagerFactory.getDefaultAlgorithm()
+            ).apply { init(keyStore) }
+            TEST_SSL = SSLContext.getInstance("TLS").apply {
+                init(keyManagers.keyManagers, trustManagers.trustManagers, null)
+            }
+            // The test client trusts this local test certificate only.
+            HttpsURLConnection.setDefaultSSLSocketFactory(TEST_SSL.socketFactory)
+        }
+    }
+}

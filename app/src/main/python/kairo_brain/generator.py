@@ -45,7 +45,10 @@ def generate(classified: Classified, context) -> BrainOutput:
         ext = classified.extracted or {}
         action = ext.get("action", "OPEN_APP")
         target = ext.get("target", "")
-        if action in ("GET_TIME", "GET_DATE", "GET_BATTERY"):
+        if action in (
+            "GET_TIME", "GET_DATE", "GET_BATTERY", "READ_SCREEN",
+            "READ_NOTIFICATIONS", "GO_BACK", "GO_HOME",
+        ):
             return SpeakAndAct(
                 text="",
                 intention=Intention(
@@ -53,12 +56,19 @@ def generate(classified: Classified, context) -> BrainOutput:
                     params={}, confidence=conf,
                 ),
             )
+        params = {"target": target}
+        if action == "PREPARE_MESSAGE":
+            params["message"] = ext.get("message", "")
         if action == "OPEN_APP":
             ack = P.ACK_OPEN_APP.format(app=target)
         elif action == "CLOSE_APP":
             ack = f"A fechar {target}."
         elif action == "CALL":
             ack = f"A ligar a {target}."
+        elif action == "PREPARE_MESSAGE":
+            ack = f"A preparar mensagem para {target}."
+        elif action == "SET_ALARM":
+            ack = f"A preparar alarme para as {target}."
         else:
             ack = P.ACK_GENERIC
         if conf < THRESHOLD_DIRECT:
@@ -67,7 +77,7 @@ def generate(classified: Classified, context) -> BrainOutput:
             text=ack,
             intention=Intention(
                 type="COMANDO_ANDROID", action=action,
-                params={"target": target}, confidence=conf, spoken_ack=ack,
+                params=params, confidence=conf, spoken_ack=ack,
             ),
         )
 

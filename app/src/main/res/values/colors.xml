@@ -1,0 +1,11 @@
+<resources>
+    <color name="kairo_bg">#03040E</color>
+    <color name="kairo_cyan">#5CF4FF</color>
+    <color name="kairo_blue">#3D6BFF</color>
+    <color name="kairo_violet">#9A6CFF</color>
+    <color name="kairo_text">#EAF5FF</color>
+    <color name="kairo_text_dim">#9AAED0</color>
+    <color name="kairo_button">#33172A5E</color>
+    <color name="kairo_button_accent">#CC3B5BFF</color>
+    <color name="kairo_stroke">#553D6BFF</color>
+</resources>

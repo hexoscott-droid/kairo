@@ -14,20 +14,30 @@ class KairoApiException(
 ) : Exception(message)
 
 /**
- * HTTPS client for the KAIRO private API.
+ * HTTPS client for the KAIRO API.
+ *
+ * Supports the VPS API described for KAIRO (GET /health, POST /api/chat with
+ * Bearer token) and the private FASE 1 API (/api/v1/...).
  *
  * The client refuses plain HTTP. Only idempotent GET calls are retried.
  * POST calls are never retried automatically; each request gets an
- * X-Request-Id so the server can reject duplicate work.
+ * X-Request-Id (or reuses the caller's id) so a safe retry can be made later.
  */
 class KairoApiClient(
     baseUrl: String,
+    private val mode: ApiMode = ApiMode.V1,
     private val tokenProvider: () -> String? = { null },
     private val connectTimeoutMs: Int = 10_000,
     private val readTimeoutMs: Int = 90_000,
     private val maxIdempotentRetries: Int = 1
 ) {
     private val baseUrl: String = baseUrl.trim().trimEnd('/')
+
+    @Volatile
+    private var cancelled = false
+
+    @Volatile
+    private var activeConnection: HttpsURLConnection? = null
 
     init {
         if (!isSecureBaseUrl(this.baseUrl)) {
@@ -44,15 +54,58 @@ class KairoApiClient(
         }
     }
 
+    /** Cancel the request in progress. A cancelled POST must not be retried. */
+    fun cancel() {
+        cancelled = true
+        val connection = activeConnection
+        try {
+            connection?.disconnect()
+        } catch (_: Exception) {
+            // The connection is already closed.
+        }
+    }
+
+    /**
+     * Detect which API is behind the URL. The Node API exposes /health and
+     * /api/chat; the FASE 1 API exposes /api/v1/health. No endpoint is guessed.
+     */
+    fun detectMode(): ApiMode {
+        return try {
+            val json = request(
+                "GET",
+                "/health",
+                authenticated = false,
+                idempotent = true,
+                allowMissingOk = true
+            )
+            if (isV1Health(json)) ApiMode.V1 else ApiMode.SIMPLE
+        } catch (e: KairoApiException) {
+            if (e.httpStatus == 404) return ApiMode.V1
+            if (e.httpStatus == 401 || e.httpStatus == 403) return ApiMode.SIMPLE
+            throw e
+        }
+    }
+
     fun health(): ServerHealth {
-        val json = request("GET", "/api/v1/health", idempotent = true)
-        val ollama = json.optJSONObject("ollama")
-        return ServerHealth(
-            status = json.optString("status", "unknown"),
-            ollamaReachable = ollama?.optBoolean("reachable", false) ?: false,
-            modelAvailable = ollama?.optBoolean("model_available", false) ?: false,
-            model = ollama?.optString("model", "") ?: ""
-        )
+        return if (mode == ApiMode.V1) {
+            val json = request(
+                "GET",
+                "/api/v1/health",
+                authenticated = false,
+                idempotent = true
+            )
+            parseV1Health(json)
+        } else {
+            val json = request(
+                "GET",
+                "/health",
+                authenticated = true,
+                requireToken = false,
+                idempotent = true,
+                allowMissingOk = true
+            )
+            parseSimpleHealth(json)
+        }
     }
 
     fun register(deviceId: String, deviceName: String, registrationKey: String): DeviceRegistration {
@@ -90,10 +143,42 @@ class KairoApiClient(
         )
     }
 
+    /** Chat with the VPS API: POST /api/chat with messages and Bearer token. */
+    fun simpleChat(messages: List<ChatMessage>, requestId: String? = null): ChatReply {
+        val array = JSONArray()
+        for (message in messages) {
+            array.put(JSONObject().apply {
+                put("role", message.role)
+                put("content", message.content)
+            })
+        }
+        val body = JSONObject().apply { put("messages", array) }
+        val json = request(
+            "POST",
+            "/api/chat",
+            body,
+            authenticated = true,
+            requestId = requestId,
+            allowMissingOk = true
+        )
+        val reply = json.optString("reply", "").trim()
+        if (reply.isEmpty()) {
+            throw KairoApiException("INVALID_RESPONSE", "Resposta invalida da VPS.", 200)
+        }
+        return ChatReply(
+            reply = reply,
+            model = json.optString("model", ""),
+            conversationId = json.optString("conversation_id", ""),
+            done = json.optBoolean("done", true)
+        )
+    }
+
+    /** Chat with the FASE 1 API: POST /api/v1/assistant/chat. */
     fun chat(
         message: String,
         conversationId: String? = null,
-        history: List<Pair<String, String>> = emptyList()
+        history: List<Pair<String, String>> = emptyList(),
+        requestId: String? = null
     ): ChatReply {
         val body = JSONObject().apply {
             put("message", message)
@@ -111,11 +196,18 @@ class KairoApiClient(
                 put("history", array)
             }
         }
-        val json = request("POST", "/api/v1/assistant/chat", body, authenticated = true)
+        val json = request(
+            "POST",
+            "/api/v1/assistant/chat",
+            body,
+            authenticated = true,
+            requestId = requestId
+        )
         return ChatReply(
             reply = json.optString("reply", ""),
             model = json.optString("model", ""),
-            conversationId = json.optString("conversation_id", "")
+            conversationId = json.optString("conversation_id", ""),
+            done = true
         )
     }
 
@@ -151,28 +243,85 @@ class KairoApiClient(
         )
     }
 
+    private fun isV1Health(json: JSONObject): Boolean {
+        return json.optString("service", "") == "kairo-api" ||
+            json.has("ollama") ||
+            json.has("version")
+    }
+
+    private fun parseV1Health(json: JSONObject): ServerHealth {
+        val ollama = json.optJSONObject("ollama")
+        val reachable = ollama?.optBoolean("reachable", false) ?: false
+        val modelAvailable = ollama?.optBoolean("model_available", false) ?: false
+        return ServerHealth(
+            status = json.optString("status", "unknown"),
+            ollamaReachable = reachable,
+            modelAvailable = modelAvailable,
+            model = ollama?.optString("model", "") ?: "",
+            mode = ApiMode.V1,
+            aiAvailable = reachable && modelAvailable
+        )
+    }
+
+    private fun parseSimpleHealth(json: JSONObject): ServerHealth {
+        val rawStatus = json.optString("status", "").trim()
+        val hasOk = json.has("ok")
+        val okValue = json.optBoolean("ok", false)
+        val status = rawStatus.ifBlank {
+            if (hasOk) {
+                if (okValue) "ok" else "degraded"
+            } else {
+                "ok"
+            }
+        }
+        val model = json.optString("model", "").ifBlank {
+            json.optJSONObject("ollama")?.optString("model", "") ?: ""
+        }
+        val healthy = status.equals("ok", ignoreCase = true) ||
+            status.equals("healthy", ignoreCase = true) ||
+            status.equals("up", ignoreCase = true) ||
+            (rawStatus.isBlank() && hasOk && okValue)
+        return ServerHealth(
+            status = if (healthy) "ok" else status,
+            ollamaReachable = healthy,
+            modelAvailable = healthy,
+            model = model,
+            mode = ApiMode.SIMPLE,
+            aiAvailable = healthy
+        )
+    }
+
     private fun request(
         method: String,
         path: String,
         body: JSONObject? = null,
         authenticated: Boolean = false,
         idempotent: Boolean = false,
-        explicitToken: String? = null
+        explicitToken: String? = null,
+        requireToken: Boolean = true,
+        requestId: String? = null,
+        allowMissingOk: Boolean = false
     ): JSONObject {
-        val requestId = UUID.randomUUID().toString()
+        val id = requestId?.takeIf { it.isNotBlank() } ?: UUID.randomUUID().toString()
         val attempts = if (idempotent) maxIdempotentRetries + 1 else 1
         for (attempt in 0 until attempts) {
             val error: KairoApiException = try {
                 return requestOnce(
-                    method, path, body, authenticated, requestId, explicitToken
+                    method, path, body, authenticated, id, explicitToken,
+                    requireToken, allowMissingOk
                 )
             } catch (e: KairoApiException) {
                 if (e.code != "NETWORK_ERROR" || e.httpStatus != null) throw e
                 e
             } catch (e: IOException) {
+                if (cancelled) {
+                    throw KairoApiException("CANCELLED", "Pedido cancelado.")
+                }
                 KairoApiException("NETWORK_ERROR", "Sem ligacao a VPS.")
             }
-            val canRetry = error.httpStatus == null && error.code == "NETWORK_ERROR"
+            val canRetry = error.httpStatus == null &&
+                error.code == "NETWORK_ERROR" &&
+                !cancelled
             if (!canRetry || attempt == attempts - 1) throw error
             try {
                 Thread.sleep(300L)
@@ -190,8 +339,13 @@ class KairoApiClient(
         body: JSONObject?,
         authenticated: Boolean,
         requestId: String,
-        explicitToken: String?
+        explicitToken: String?,
+        requireToken: Boolean,
+        allowMissingOk: Boolean
     ): JSONObject {
+        if (cancelled) {
+            throw KairoApiException("CANCELLED", "Pedido cancelado.")
+        }
         val url = try {
             URL(baseUrl + path)
         } catch (e: Exception) {
@@ -200,6 +354,7 @@ class KairoApiClient(
         val rawConnection = url.openConnection()
         val connection = rawConnection as? HttpsURLConnection
             ?: throw KairoApiException("INSECURE_CONNECTION", "A ligacao a VPS tem de usar HTTPS.")
+        activeConnection = connection
         try {
             connection.requestMethod = method
             connection.connectTimeout = connectTimeoutMs
@@ -208,24 +363,29 @@ class KairoApiClient(
             connection.instanceFollowRedirects = false
             connection.setRequestProperty("Accept", "application/json")
             connection.setRequestProperty("X-Request-Id", requestId)
-            connection.setRequestProperty("User-Agent", "KAIRO-Android/1.0")
+            connection.setRequestProperty("User-Agent", "KAIRO-Android/2.0")
 
             if (authenticated) {
                 val token = explicitToken ?: tokenProvider()
                 if (token.isNullOrBlank()) {
-                    throw KairoApiException("UNAUTHORIZED", "Dispositivo sem token.", 401)
+                    if (requireToken) {
+                        throw KairoApiException("UNAUTHORIZED", "Dispositivo sem token.", 401)
+                    }
+                } else {
+                    connection.setRequestProperty("Authorization", "Bearer $token")
                 }
-                connection.setRequestProperty("Authorization", "Bearer $token")
             }
 
             if (body != null) {
                 connection.doOutput = true
                 connection.setRequestProperty("Content-Type", "application/json; charset=utf-8")
                 val bytes = body.toString().toByteArray(Charsets.UTF_8)
-                connection.setFixedLengthStreamingMode(bytes.size)
                 connection.outputStream.use { it.write(bytes) }
             }
 
+            if (cancelled) {
+                throw KairoApiException("CANCELLED", "Pedido cancelado.")
+            }
             val status = connection.responseCode
             val stream = if (status in 200..299) connection.inputStream else connection.errorStream
             val raw = stream?.bufferedReader(Charsets.UTF_8)?.use { it.readText() } ?: ""
@@ -235,16 +395,33 @@ class KairoApiClient(
                 throw KairoApiException("INVALID_RESPONSE", "Resposta invalida da VPS.", status)
             }
             if (status in 200..299) {
-                if (parsed.optBoolean("ok", false)) return parsed
+                if (allowMissingOk || parsed.optBoolean("ok", false)) return parsed
                 throw KairoApiException("INVALID_RESPONSE", "Resposta invalida da VPS.", status)
             }
-            val error = parsed.optJSONObject("error")
-            val code = error?.optString("code", "")?.takeIf { it.isNotBlank() } ?: "HTTP_$status"
-            val message = error?.optString("message", "")?.takeIf { it.isNotBlank() }
-                ?: "Erro da VPS ($status)."
+            val errorValue = parsed.opt("error")
+            val errorObject = errorValue as? JSONObject
+            val errorText = (errorValue as? String)?.trim().orEmpty()
+            val code = errorObject?.optString("code", "")?.takeIf { it.isNotBlank() }
+                ?: "HTTP_$status"
+            val serverMessage = errorObject?.optString("message", "")?.trim().orEmpty()
+            val plainMessage = (parsed.opt("message") as? String)?.trim().orEmpty()
+            val message = serverMessage.ifBlank { errorText }.ifBlank { plainMessage }
+                .ifBlank { "Erro da VPS ($status)." }
             throw KairoApiException(code, message, status)
+        } catch (e: KairoApiException) {
+            throw e
+        } catch (e: IOException) {
+            if (cancelled) {
+                throw KairoApiException("CANCELLED", "Pedido cancelado.")
+            }
+            throw KairoApiException("NETWORK_ERROR", "Sem ligacao a VPS.")
         } finally {
-            connection.disconnect()
+            if (activeConnection === connection) activeConnection = null
+            try {
+                connection.disconnect()
+            } catch (_: Exception) {
+                // Ignore close errors.
+            }
         }
     }
 }
