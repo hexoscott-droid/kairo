@@ -4,6 +4,8 @@ plugins {
     id("com.chaquo.python")
 }
 
+val kairoApiUrl: String = (project.findProperty("KAIRO_API_URL") as String?) ?: ""
+
 android {
     namespace = "com.kairo.android"
     compileSdk = 34
@@ -14,6 +16,12 @@ android {
         targetSdk = 34
         versionCode = 1
         versionName = "1.0"
+
+        buildConfigField(
+            "String",
+            "KAIRO_API_URL",
+            "\"${kairoApiUrl.replace("\\", "\\\\").replace("\"", "\\\"")}\""
+        )
 
         ndk {
             abiFilters += listOf("arm64-v8a")
@@ -33,6 +41,10 @@ android {
 
     kotlinOptions {
         jvmTarget = "17"
+    }
+
+    buildFeatures {
+        buildConfig = true
     }
 }
 

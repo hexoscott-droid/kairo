@@ -14,6 +14,11 @@ __pycache__/
 *.py[cod]
 *$py.class
 
+# Segredos e dados locais da API
+.env
+server/data/
+server/**/*.env
+
 # Ficheiros de sistema
 .DS_Store
 Thumbs.db

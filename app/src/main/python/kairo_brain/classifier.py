@@ -176,7 +176,7 @@ def classify(text, context=None):
     # 4. Memory delete (before read/write)
     m = _DELETE_MEM_RE.match(t)
     if m:
-        kw = m.group(1).strip()
+        kw = _strip_artigos(m.group(1).strip())
         return Classified(MEMORIA_ESQUECE, 0.90, text, {"keyword": kw})
 
     # 5. Memory read

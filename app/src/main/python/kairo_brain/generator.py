@@ -99,12 +99,13 @@ def generate(classified: Classified, context) -> BrainOutput:
         mem = MEM.get_memory()
         if not mem:
             return Speak("Nao consigo aceder a memoria, Senhor.")
-        n = mem.delete_facts(keyword)
+        clear_all = not keyword or keyword.strip().lower() == "tudo"
+        n = mem.delete_facts(None if clear_all else keyword)
         if n == 0:
             return Speak("Nao tinha nada guardado sobre isso, Senhor.")
-        if keyword:
-            return Speak(P.with_address(f"Esquecido: {keyword}."))
-        return Speak(P.with_address(f"Esquecidos {n} factos."))
+        if clear_all:
+            return Speak(P.with_address(f"Esquecidos {n} factos."))
+        return Speak(P.with_address(f"Esquecido: {keyword}."))
     if intent == FORA_DE_ESCOPO:
         return Refuse(P.REFUSE_OUT_OF_SCOPE)
     return AskClarification(P.CLARIFY_GENERIC)

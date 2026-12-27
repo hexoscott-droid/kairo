@@ -3,4 +3,18 @@
     <string name="hint_input">Diz algo...</string>
     <string name="send">Enviar</string>
     <string name="mic">Microfone</string>
+    <string name="vps">VPS</string>
+    <string name="api_not_configured">VPS: nao configurada</string>
+    <string name="api_not_paired">VPS: configurada, sem emparelhamento</string>
+    <string name="api_checking">VPS: a verificar...</string>
+    <string name="api_connecting">VPS: a ligar...</string>
+    <string name="api_online">VPS: ligada, IA disponivel</string>
+    <string name="api_degraded">VPS: ligada, IA indisponivel</string>
+    <string name="api_offline">VPS: sem ligacao</string>
+    <string name="api_pair_failed">VPS: falha ao ligar</string>
+    <string name="api_dialog_title">Ligacao a VPS</string>
+    <string name="api_url_hint">https://api.exemplo.mz</string>
+    <string name="api_key_hint">Chave de registo</string>
+    <string name="api_url_required">Indique a URL HTTPS</string>
+    <string name="connect">Ligar</string>
 </resources>
