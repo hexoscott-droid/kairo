@@ -1,0 +1,70 @@
+name: Build APK
+
+# Compila o APK do KAIRO na nuvem (GitHub) e disponibiliza para download.
+#  - A cada push para main / para esta branch / para uma tag "v*"
+#  - Ou manualmente (aba Actions -> Run workflow)
+on:
+  push:
+    branches: ["main", "arena/d922e12f-kairo"]
+    tags: ["v*"]
+  workflow_dispatch:
+
+concurrency:
+  group: build-apk-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: Build debug APK
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write # necessário para criar Release nas tags
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      # Chaquopy executa o buildPython("python3"); alinhamos com a versão 3.11 do app.
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+
+      # Instala o Android SDK (cmdline-tools) e aceita as licenças.
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Install Android SDK packages
+        run: |
+          sdkmanager --install "platform-tools" "platforms;android-34" "build-tools;34.0.0"
+          yes | sdkmanager --licenses
+
+      - name: Grant execute permission for gradlew
+        run: chmod +x gradlew
+
+      # Chaquopy já traz as bibliotecas nativas pré-compiladas -> NÃO é preciso instalar o NDK.
+      - name: Build debug APK
+        uses: gradle/gradle-build-action@v3
+        with:
+          arguments: assembleDebug --no-daemon
+
+      - name: Upload APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: kairo-apk
+          path: app/build/outputs/apk/debug/*.apk
+          if-no-files-found: error
+
+      # Se a build veio de uma tag "v*", cria um Release com o APK (URL estável p/ baixar no telemóvel).
+      - name: Publish release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: app/build/outputs/apk/debug/*.apk
+          generate_release_notes: true
