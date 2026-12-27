@@ -76,7 +76,8 @@ class KairoApiClient(
                 "/health",
                 authenticated = false,
                 idempotent = true,
-                allowMissingOk = true
+                allowMissingOk = true,
+                allowPlainText = true
             )
             if (isV1Health(json)) ApiMode.V1 else ApiMode.SIMPLE
         } catch (e: KairoApiException) {
@@ -102,7 +103,8 @@ class KairoApiClient(
                 authenticated = true,
                 requireToken = false,
                 idempotent = true,
-                allowMissingOk = true
+                allowMissingOk = true,
+                allowPlainText = true
             )
             parseSimpleHealth(json)
         }
@@ -244,9 +246,9 @@ class KairoApiClient(
     }
 
     private fun isV1Health(json: JSONObject): Boolean {
-        return json.optString("service", "") == "kairo-api" ||
-            json.has("ollama") ||
-            json.has("version")
+        if (json.optString("service", "") == "kairo-api") return true
+        val ollama = json.optJSONObject("ollama") ?: return false
+        return ollama.has("reachable") || ollama.has("model_available")
     }
 
     private fun parseV1Health(json: JSONObject): ServerHealth {
@@ -267,6 +269,7 @@ class KairoApiClient(
         val rawStatus = json.optString("status", "").trim()
         val hasOk = json.has("ok")
         val okValue = json.optBoolean("ok", false)
+        val plainText = json.optBoolean("_plain_text", false)
         val status = rawStatus.ifBlank {
             if (hasOk) {
                 if (okValue) "ok" else "degraded"
@@ -277,10 +280,16 @@ class KairoApiClient(
         val model = json.optString("model", "").ifBlank {
             json.optJSONObject("ollama")?.optString("model", "") ?: ""
         }
-        val healthy = status.equals("ok", ignoreCase = true) ||
-            status.equals("healthy", ignoreCase = true) ||
-            status.equals("up", ignoreCase = true) ||
-            (rawStatus.isBlank() && hasOk && okValue)
+        val healthy = if (plainText) {
+            val lower = rawStatus.lowercase()
+            listOf("degrad", "down", "error", "offline", "unavailable")
+                .none { lower.contains(it) }
+        } else {
+            status.equals("ok", ignoreCase = true) ||
+                status.equals("healthy", ignoreCase = true) ||
+                status.equals("up", ignoreCase = true) ||
+                (rawStatus.isBlank() && hasOk && okValue)
+        }
         return ServerHealth(
             status = if (healthy) "ok" else status,
             ollamaReachable = healthy,
@@ -300,7 +309,8 @@ class KairoApiClient(
         explicitToken: String? = null,
         requireToken: Boolean = true,
         requestId: String? = null,
-        allowMissingOk: Boolean = false
+        allowMissingOk: Boolean = false,
+        allowPlainText: Boolean = false
     ): JSONObject {
         val id = requestId?.takeIf { it.isNotBlank() } ?: UUID.randomUUID().toString()
         val attempts = if (idempotent) maxIdempotentRetries + 1 else 1
@@ -308,7 +318,7 @@ class KairoApiClient(
             val error: KairoApiException = try {
                 return requestOnce(
                     method, path, body, authenticated, id, explicitToken,
-                    requireToken, allowMissingOk
+                    requireToken, allowMissingOk, allowPlainText
                 )
             } catch (e: KairoApiException) {
                 if (e.code != "NETWORK_ERROR" || e.httpStatus != null) throw e
@@ -341,7 +351,8 @@ class KairoApiClient(
         requestId: String,
         explicitToken: String?,
         requireToken: Boolean,
-        allowMissingOk: Boolean
+        allowMissingOk: Boolean,
+        allowPlainText: Boolean
     ): JSONObject {
         if (cancelled) {
             throw KairoApiException("CANCELLED", "Pedido cancelado.")
@@ -387,16 +398,33 @@ class KairoApiClient(
                 throw KairoApiException("CANCELLED", "Pedido cancelado.")
             }
             val status = connection.responseCode
+            val contentType = connection.contentType
+                ?.substringBefore(';')?.trim()?.lowercase().orEmpty()
             val stream = if (status in 200..299) connection.inputStream else connection.errorStream
             val raw = stream?.bufferedReader(Charsets.UTF_8)?.use { it.readText() } ?: ""
+            val rawTrim = raw.trim()
             val parsed = try {
-                if (raw.isBlank()) JSONObject() else JSONObject(raw)
+                if (rawTrim.isEmpty()) JSONObject() else JSONObject(rawTrim)
             } catch (e: Exception) {
-                throw KairoApiException("INVALID_RESPONSE", "Resposta invalida da VPS.", status)
+                if (status in 200..299 && allowPlainText && isPlainTextHealth(rawTrim, contentType)) {
+                    JSONObject()
+                        .put("status", rawTrim.ifBlank { "ok" })
+                        .put("_plain_text", true)
+                } else {
+                    throw KairoApiException(
+                        "INVALID_RESPONSE",
+                        invalidResponseMessage(status, contentType, rawTrim),
+                        status
+                    )
+                }
             }
             if (status in 200..299) {
                 if (allowMissingOk || parsed.optBoolean("ok", false)) return parsed
-                throw KairoApiException("INVALID_RESPONSE", "Resposta invalida da VPS.", status)
+                throw KairoApiException(
+                    "INVALID_RESPONSE",
+                    invalidResponseMessage(status, contentType, rawTrim),
+                    status
+                )
             }
             val errorValue = parsed.opt("error")
             val errorObject = errorValue as? JSONObject
@@ -424,4 +452,24 @@ class KairoApiClient(
             }
         }
     }
+
+    private fun isPlainTextHealth(raw: String, contentType: String): Boolean {
+        if (raw.length > 64) return false
+        if (contentType.contains("html") || contentType.contains("xml")) return false
+        return raw.none { it == '<' || it == '{' || it == '[' }
+    }
+
+    private fun invalidResponseMessage(status: Int, contentType: String, raw: String): String {
+        val meta = buildString {
+            append("HTTP ").append(status)
+            if (contentType.isNotBlank()) append(", ").append(contentType)
+        }
+        val snippet = raw.replace(Regex("\\s+"), " ").trim().take(80)
+        return if (snippet.isEmpty()) {
+            "Resposta invalida da VPS ($meta)."
+        } else {
+            "Resposta invalida da VPS ($meta): $snippet"
+        }
+    }
+
 }

@@ -42,8 +42,16 @@ class KairoApiClientHttpTest {
     @Volatile
     private var lastContentType: String? = null
 
+    @Volatile
+    private var healthResponse: String = """{"status":"ok","model":"gemma3:4b"}"""
+
+    @Volatile
+    private var healthContentType: String = "application/json; charset=utf-8"
+
     @Before
     fun setUp() {
+        healthResponse = """{"status":"ok","model":"gemma3:4b"}"""
+        healthContentType = "application/json; charset=utf-8"
         serverSocket = TEST_SSL.serverSocketFactory.createServerSocket(
             0, 50, InetAddress.getByName("127.0.0.1")
         ) as SSLServerSocket
@@ -103,13 +111,7 @@ class KairoApiClientHttpTest {
         val body = String(bodyBytes, 0, read, Charsets.UTF_8)
 
         val (status, response) = when {
-            method == "GET" && path == "/health" -> Pair(
-                200,
-                JSONObject().apply {
-                    put("status", "ok")
-                    put("model", "gemma3:4b")
-                }.toString()
-            )
+            method == "GET" && path == "/health" -> Pair(200, healthResponse)
             method == "POST" && path == "/api/chat" -> handleChat(headers, body)
             else -> Pair(404, JSONObject().put("error", "nao encontrado").toString())
         }
@@ -120,8 +122,13 @@ class KairoApiClientHttpTest {
             404 -> "Not Found"
             else -> "Error"
         }
+        val contentType = if (path == "/health") {
+            healthContentType
+        } else {
+            "application/json; charset=utf-8"
+        }
         val header = "HTTP/1.1 $status $reason\r\n" +
-            "Content-Type: application/json; charset=utf-8\r\n" +
+            "Content-Type: $contentType\r\n" +
             "Content-Length: ${raw.size}\r\n" +
             "Connection: close\r\n\r\n"
         output.write(header.toByteArray(Charsets.UTF_8))
@@ -203,6 +210,54 @@ class KairoApiClientHttpTest {
         assertEquals("Ola KAIRO", sent.getJSONObject(0).getString("content"))
         assertEquals("assistant", sent.getJSONObject(1).getString("role"))
         assertEquals("user", sent.getJSONObject(2).getString("role"))
+    }
+
+    @Test
+    fun healthWithVersionOrOllamaFieldStaysSimple() {
+        healthResponse = """{"status":"ok","version":"1.0.0","ollama":{"model":"gemma3:4b"}}"""
+        val client = KairoApiClient(
+            baseUrl = baseUrl,
+            mode = ApiMode.SIMPLE,
+            tokenProvider = { "token-de-teste" }
+        )
+        assertEquals(ApiMode.SIMPLE, client.detectMode())
+        val health = client.health()
+        assertTrue(health.aiAvailable)
+        assertEquals("gemma3:4b", health.model)
+    }
+
+    @Test
+    fun plainTextHealthIsAccepted() {
+        healthResponse = "OK"
+        healthContentType = "text/plain; charset=utf-8"
+        val client = KairoApiClient(
+            baseUrl = baseUrl,
+            mode = ApiMode.SIMPLE,
+            tokenProvider = { "token-de-teste" }
+        )
+        assertEquals(ApiMode.SIMPLE, client.detectMode())
+        assertTrue(client.health().aiAvailable)
+    }
+
+    @Test
+    fun htmlHealthReportsHttpStatusAndContentType() {
+        healthResponse = "<html><body>Not found</body></html>"
+        healthContentType = "text/html; charset=utf-8"
+        val client = KairoApiClient(
+            baseUrl = baseUrl,
+            mode = ApiMode.SIMPLE,
+            tokenProvider = { "token-de-teste" }
+        )
+        val error = try {
+            client.detectMode()
+            null
+        } catch (e: KairoApiException) {
+            e
+        }
+        assertNotNull(error)
+        assertEquals("INVALID_RESPONSE", error!!.code)
+        assertTrue(error.message!!.contains("HTTP 200"))
+        assertTrue(error.message!!.contains("text/html"))
     }
 
     @Test
