@@ -32,6 +32,7 @@ class DeviceStore:
         self.path = path
         self._lock = threading.RLock()
         self._devices = {}
+        self._pairings = []
         self._load()
 
     def _load(self):
@@ -45,8 +46,14 @@ class DeviceStore:
                 self._devices = {
                     k: v for k, v in devices.items() if isinstance(k, str) and isinstance(v, dict)
                 }
+            pairings = data.get("pairings", []) if isinstance(data, dict) else []
+            if isinstance(pairings, list):
+                self._pairings = [p for p in pairings if isinstance(p, dict)]
+            else:
+                self._pairings = []
         except Exception:
             self._devices = {}
+            self._pairings = []
 
     def _save(self):
         folder = os.path.dirname(self.path)
@@ -54,7 +61,12 @@ class DeviceStore:
             os.makedirs(folder, exist_ok=True)
         tmp = self.path + ".tmp"
         with open(tmp, "w", encoding="utf-8") as f:
-            json.dump({"devices": self._devices}, f, ensure_ascii=False, indent=2)
+            json.dump(
+                {"devices": self._devices, "pairings": self._pairings},
+                f,
+                ensure_ascii=False,
+                indent=2,
+            )
         os.replace(tmp, self.path)
 
     def register(self, device_id, device_name, ttl_days, now=None):
@@ -130,3 +142,105 @@ class DeviceStore:
     def count(self):
         with self._lock:
             return len(self._devices)
+
+    # ---------- device pairing ----------
+
+    def create_pairing_request(self, requester_id, requester_name, target_device_id, ttl_seconds, now=None):
+        """Create a one-time pairing code. Only the hash of the code is stored."""
+        now = int(time.time() if now is None else now)
+        code = "%06d" % secrets.randbelow(1000000)
+        pairing = {
+            "pairing_id": secrets.token_hex(12),
+            "requester_device_id": requester_id,
+            "requester_name": requester_name,
+            "target_device_id": target_device_id or "",
+            "approver_device_id": "",
+            "approver_name": "",
+            "status": "pending",
+            "code_hash": _hash_token("pairing:" + code),
+            "code_expires_at": now + int(ttl_seconds),
+            "created_at": now,
+            "approved_at": 0,
+            "revoked_at": 0,
+        }
+        with self._lock:
+            # Keep at most 20 pending requests per requester.
+            pending = [
+                p for p in self._pairings
+                if p.get("status") == "pending"
+                and p.get("requester_device_id") == requester_id
+                and int(p.get("code_expires_at", 0)) > now
+            ]
+            if len(pending) >= 20:
+                return None, None
+            self._pairings.append(pairing)
+            self._save()
+            return dict(pairing), code
+
+    def approve_pairing(self, code, approver_id, approver_name, now=None):
+        """Approve a pending request with its one-time code. Both sides consent."""
+        if not code or not isinstance(code, str):
+            return None
+        now = int(time.time() if now is None else now)
+        digest = _hash_token("pairing:" + code)
+        with self._lock:
+            for pairing in self._pairings:
+                if pairing.get("status") != "pending":
+                    continue
+                if int(pairing.get("code_expires_at", 0)) <= now:
+                    pairing["status"] = "expired"
+                    continue
+                stored = pairing.get("code_hash", "")
+                if not stored or not hmac.compare_digest(stored, digest):
+                    continue
+                if pairing.get("requester_device_id") == approver_id:
+                    return None
+                target = pairing.get("target_device_id", "")
+                if target and target != approver_id:
+                    return None
+                pairing["status"] = "active"
+                pairing["approver_device_id"] = approver_id
+                pairing["approver_name"] = approver_name
+                pairing["approved_at"] = now
+                pairing["code_hash"] = ""
+                pairing["code_expires_at"] = 0
+                self._save()
+                return dict(pairing)
+            self._save()
+        return None
+
+    def list_pairings(self, device_id, now=None):
+        now = int(time.time() if now is None else now)
+        with self._lock:
+            changed = False
+            for p in self._pairings:
+                if p.get("status") == "pending" and int(p.get("code_expires_at", 0)) <= now:
+                    p["status"] = "expired"
+                    changed = True
+            if changed:
+                self._save()
+            return [
+                dict(p) for p in self._pairings
+                if p.get("requester_device_id") == device_id
+                or p.get("approver_device_id") == device_id
+            ]
+
+    def revoke_pairing(self, pairing_id, device_id, now=None):
+        now = int(time.time() if now is None else now)
+        with self._lock:
+            for p in self._pairings:
+                if p.get("pairing_id") != pairing_id:
+                    continue
+                if device_id not in (
+                    p.get("requester_device_id"), p.get("approver_device_id")
+                ):
+                    return False
+                if p.get("status") == "revoked":
+                    return True
+                p["status"] = "revoked"
+                p["revoked_at"] = now
+                p["code_hash"] = ""
+                p["code_expires_at"] = 0
+                self._save()
+                return True
+        return False

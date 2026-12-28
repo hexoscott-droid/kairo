@@ -13,6 +13,13 @@ interface VoiceInput {
     )
     fun cancel()
     fun destroy()
+
+    /**
+     * Optional second recognizer used while KAIRO is speaking. The default
+     * no-op keeps simple fakes and devices without barge-in working.
+     */
+    fun startBargeIn(onSpeech: (String) -> Unit) {}
+    fun stopBargeIn() {}
 }
 
 /** Speech output port, implemented by TextToSpeechManager. */

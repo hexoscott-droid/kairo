@@ -105,6 +105,7 @@ class KairoService:
         self._idempotency_ttl = float(idempotency_ttl)
         self._cache = {}
         self._cache_lock = threading.Lock()
+        self._pairing_failures = {}
         self._routes = {
             "/api/v1/health": {"GET": self._health},
             "/api/v1/auth/register": {"POST": self._register},
@@ -112,6 +113,10 @@ class KairoService:
             "/api/v1/assistant/chat": {"POST": self._chat},
             "/api/v1/assistant/intent": {"POST": self._intent},
             "/api/v1/device/status": {"GET": self._device_status},
+            "/api/v1/pairing": {"GET": self._pairing_list},
+            "/api/v1/pairing/request": {"POST": self._pairing_request},
+            "/api/v1/pairing/approve": {"POST": self._pairing_approve},
+            "/api/v1/pairing/revoke": {"POST": self._pairing_revoke},
         }
 
     # ---------- transport ----------
@@ -452,3 +457,129 @@ class KairoService:
             },
         }
         return 200, payload
+
+    # ---------- secure device pairing ----------
+
+    def _public_pairing(self, pairing, viewer_id):
+        requester = pairing.get("requester_device_id", "")
+        approver = pairing.get("approver_device_id", "")
+        if viewer_id == requester:
+            peer_id = approver or pairing.get("target_device_id", "")
+            peer_name = pairing.get("approver_name", "")
+            role = "requester"
+        else:
+            peer_id = requester
+            peer_name = pairing.get("requester_name", "")
+            role = "approver"
+        if not peer_name and peer_id:
+            peer = self.store.get(peer_id)
+            peer_name = peer.get("device_name", "") if peer else ""
+        return {
+            "pairing_id": pairing.get("pairing_id", ""),
+            "role": role,
+            "peer_device_id": peer_id,
+            "peer_device_name": peer_name,
+            "status": pairing.get("status", ""),
+            "created_at": int(pairing.get("created_at", 0)),
+            "approved_at": int(pairing.get("approved_at", 0)),
+            "revoked_at": int(pairing.get("revoked_at", 0)),
+            "code_expires_at": int(pairing.get("code_expires_at", 0)),
+        }
+
+    def _pairing_request(self, headers, body):
+        record, _ = self._require_device(headers, body)
+        data = self._json_body(headers, body, allow_empty=True)
+        target = data.get("target_device_id") or ""
+        if not isinstance(target, str) or len(target) > 128:
+            raise ApiError("INVALID_TARGET_DEVICE", "target_device_id invalido.", 422)
+        target = target.strip()
+        if target:
+            if not DEVICE_ID_RE.match(target):
+                raise ApiError("INVALID_TARGET_DEVICE", "target_device_id invalido.", 422)
+            if target == record["device_id"]:
+                raise ApiError("INVALID_TARGET_DEVICE", "Nao pode emparelhar consigo proprio.", 422)
+            if self.store.get(target) is None:
+                raise ApiError("TARGET_NOT_FOUND", "Dispositivo de destino nao encontrado.", 404)
+        pairing, code = self.store.create_pairing_request(
+            record["device_id"],
+            record.get("device_name", ""),
+            target,
+            self.PAIRING_TTL_SECONDS,
+            now=int(self._now()),
+        )
+        if pairing is None:
+            raise ApiError(
+                "TOO_MANY_PAIRING_REQUESTS",
+                "Demasiados pedidos de emparelhamento pendentes.",
+                429,
+            )
+        return 201, {
+            "ok": True,
+            "pairing_id": pairing["pairing_id"],
+            "code": code,
+            "target_device_id": target,
+            "status": "pending",
+            "expires_at": pairing["code_expires_at"],
+            "message": "Mostre o codigo no outro telefone. O codigo so pode ser usado uma vez.",
+        }
+
+    def _pairing_approve(self, headers, body):
+        record, _ = self._require_device(headers, body)
+        device_id = record["device_id"]
+        now_mono = self._monotonic()
+        failures, reset_at = self._pairing_failures.get(device_id, (0, 0.0))
+        if reset_at and now_mono >= reset_at:
+            failures, reset_at = 0, 0.0
+        if failures >= self.PAIRING_MAX_ATTEMPTS:
+            raise ApiError(
+                "PAIRING_RATE_LIMITED",
+                "Demasiadas tentativas. Tente novamente dentro de alguns minutos.",
+                429,
+            )
+        data = self._json_body(headers, body)
+        code = data.get("code")
+        if not isinstance(code, str) or not re.match(r"^\d{6}$", code.strip()):
+            raise ApiError("INVALID_PAIRING_CODE", "Codigo invalido ou expirado.", 422)
+        pairing = self.store.approve_pairing(
+            code.strip(),
+            device_id,
+            record.get("device_name", ""),
+            now=int(self._now()),
+        )
+        if pairing is None:
+            self._pairing_failures[device_id] = (
+                failures + 1,
+                reset_at or (now_mono + self.PAIRING_FAILURE_WINDOW_SECONDS),
+            )
+            raise ApiError("INVALID_PAIRING_CODE", "Codigo invalido ou expirado.", 404)
+        self._pairing_failures.pop(device_id, None)
+        return 200, {
+            "ok": True,
+            "pairing": self._public_pairing(pairing, device_id),
+        }
+
+    def _pairing_list(self, headers, body):
+        record, _ = self._require_device(headers, body)
+        device_id = record["device_id"]
+        items = self.store.list_pairings(device_id, now=int(self._now()))
+        return 200, {
+            "ok": True,
+            "pairings": [self._public_pairing(p, device_id) for p in items],
+        }
+
+    def _pairing_revoke(self, headers, body):
+        record, _ = self._require_device(headers, body)
+        data = self._json_body(headers, body)
+        pairing_id = data.get("pairing_id")
+        if not isinstance(pairing_id, str) or not pairing_id.strip():
+            raise ApiError("INVALID_PAIRING_ID", "pairing_id e obrigatorio.", 422)
+        revoked = self.store.revoke_pairing(
+            pairing_id.strip(), record["device_id"], now=int(self._now())
+        )
+        if not revoked:
+            raise ApiError("PAIRING_NOT_FOUND", "Emparelhamento nao encontrado.", 404)
+        return 200, {"ok": True, "pairing_id": pairing_id.strip(), "revoked": True}
+
+    PAIRING_TTL_SECONDS = 600
+    PAIRING_MAX_ATTEMPTS = 5
+    PAIRING_FAILURE_WINDOW_SECONDS = 600.0

@@ -23,6 +23,11 @@ class SpeechRecognizerManager(private val context: Context) : VoiceInput {
     private var fallbackAttempted = false
     private var callbacks: Callbacks? = null
 
+    // Separate recognizer used only while KAIRO speaks, for barge-in.
+    private var bargeRecognizer: SpeechRecognizer? = null
+    private var bargeListening = false
+    private var bargeOnSpeech: ((String) -> Unit)? = null
+
     private fun createRecognizer(onDevice: Boolean): SpeechRecognizer {
         return if (onDevice && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
             SpeechRecognizer.isOnDeviceRecognitionAvailable(context)
@@ -121,17 +126,15 @@ class SpeechRecognizerManager(private val context: Context) : VoiceInput {
         startWithCurrentCallbacks()
     }
 
-    private fun startWithCurrentCallbacks() {
-        val current = callbacks ?: return
-        isListening = true
-        val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
+    private fun recognizeIntent(partial: Boolean): Intent =
+        Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
             putExtra(
                 RecognizerIntent.EXTRA_LANGUAGE_MODEL,
                 RecognizerIntent.LANGUAGE_MODEL_WEB_SEARCH
             )
             putExtra(RecognizerIntent.EXTRA_LANGUAGE, "pt-PT")
             putExtra(RecognizerIntent.EXTRA_LANGUAGE_PREFERENCE, "pt-PT")
-            putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
+            putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, partial)
             putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 5)
             putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 900L)
             putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, 500L)
@@ -140,12 +143,93 @@ class SpeechRecognizerManager(private val context: Context) : VoiceInput {
                 putExtra(RecognizerIntent.EXTRA_PREFER_OFFLINE, true)
             }
         }
+
+    private fun startWithCurrentCallbacks() {
+        val current = callbacks ?: return
+        isListening = true
         try {
-            recognizer?.startListening(intent)
+            recognizer?.startListening(recognizeIntent(partial = true))
         } catch (e: Exception) {
             isListening = false
             callbacks = null
             current.onError(SpeechRecognizer.ERROR_CLIENT, "nao consegui iniciar o microfone")
+        }
+    }
+
+    /**
+     * Starts a second, short-lived recognizer while KAIRO speaks. It delivers
+     * partial or final words to the controller, which filters out KAIRO's own
+     * voice before treating them as a user interruption.
+     */
+    override fun startBargeIn(onSpeech: (String) -> Unit) {
+        if (bargeListening || !SpeechRecognizer.isRecognitionAvailable(context)) return
+        bargeOnSpeech = onSpeech
+        val r = try {
+            SpeechRecognizer.createSpeechRecognizer(context)
+        } catch (e: Exception) {
+            bargeOnSpeech = null
+            return
+        }
+        bargeRecognizer = r
+        bargeListening = true
+        r.setRecognitionListener(object : RecognitionListener {
+            override fun onReadyForSpeech(params: Bundle?) {}
+            override fun onBeginningOfSpeech() {}
+            override fun onRmsChanged(rmsdB: Float) {}
+            override fun onBufferReceived(buffer: ByteArray?) {}
+            override fun onEndOfSpeech() {}
+            override fun onEvent(eventType: Int, params: Bundle?) {}
+
+            override fun onPartialResults(partialResults: Bundle?) {
+                val text = partialResults
+                    ?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
+                    ?.firstOrNull()
+                if (!text.isNullOrBlank()) deliverBargeIn(r, text)
+            }
+
+            override fun onResults(results: Bundle?) {
+                val text = results
+                    ?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
+                    ?.firstOrNull()
+                if (!text.isNullOrBlank()) deliverBargeIn(r, text)
+                if (bargeRecognizer === r) stopBargeIn()
+            }
+
+            override fun onError(error: Int) {
+                // No speech, timeout or recognizer busy: simply stop listening
+                // for barge-in until the controller starts a new utterance.
+                if (bargeRecognizer === r) stopBargeIn()
+            }
+        })
+        try {
+            r.startListening(recognizeIntent(partial = true))
+        } catch (e: Exception) {
+            stopBargeIn()
+        }
+    }
+
+    private fun deliverBargeIn(from: SpeechRecognizer, text: String) {
+        if (!bargeListening || bargeRecognizer !== from) return
+        val callback = bargeOnSpeech ?: return
+        callback.invoke(text)
+    }
+
+    override fun stopBargeIn() {
+        bargeListening = false
+        bargeOnSpeech = null
+        val r = bargeRecognizer
+        bargeRecognizer = null
+        if (r != null) {
+            try {
+                r.cancel()
+            } catch (_: Exception) {
+                // Already stopped.
+            }
+            try {
+                r.destroy()
+            } catch (_: Exception) {
+                // Already destroyed.
+            }
         }
     }
 
@@ -164,6 +248,7 @@ class SpeechRecognizerManager(private val context: Context) : VoiceInput {
 
     override fun destroy() {
         cancel()
+        stopBargeIn()
         try {
             recognizer?.destroy()
         } catch (_: Exception) {

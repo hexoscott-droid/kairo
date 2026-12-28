@@ -291,6 +291,57 @@ class KairoApiClient(
         )
     }
 
+    /** Start a secure pairing request and receive a one-time 6-digit code. */
+    fun createPairingRequest(targetDeviceId: String? = null): PairingRequest {
+        val body = JSONObject().apply {
+            if (!targetDeviceId.isNullOrBlank()) {
+                put("target_device_id", targetDeviceId.trim())
+            }
+        }
+        val json = request("POST", "/api/v1/pairing/request", body, authenticated = true)
+        return PairingRequest(
+            pairingId = json.optString("pairing_id", ""),
+            code = json.optString("code", ""),
+            targetDeviceId = json.optString("target_device_id", ""),
+            expiresAt = json.optLong("expires_at", 0L)
+        )
+    }
+
+    /** Approve a code shown by another device. Both devices must consent. */
+    fun approvePairing(code: String): PairingInfo {
+        val body = JSONObject().apply { put("code", code.trim()) }
+        val json = request("POST", "/api/v1/pairing/approve", body, authenticated = true)
+        return parsePairing(json.optJSONObject("pairing") ?: JSONObject())
+    }
+
+    fun listPairings(): List<PairingInfo> {
+        val json = request(
+            "GET", "/api/v1/pairing", authenticated = true, idempotent = true
+        )
+        val array = json.optJSONArray("pairings") ?: JSONArray()
+        return (0 until array.length()).mapNotNull { index ->
+            array.optJSONObject(index)?.let { parsePairing(it) }
+        }
+    }
+
+    fun revokePairing(pairingId: String): Boolean {
+        val body = JSONObject().apply { put("pairing_id", pairingId) }
+        val json = request("POST", "/api/v1/pairing/revoke", body, authenticated = true)
+        return json.optBoolean("revoked", false)
+    }
+
+    private fun parsePairing(json: JSONObject): PairingInfo = PairingInfo(
+        pairingId = json.optString("pairing_id", ""),
+        role = json.optString("role", ""),
+        peerDeviceId = json.optString("peer_device_id", ""),
+        peerDeviceName = json.optString("peer_device_name", ""),
+        status = json.optString("status", ""),
+        createdAt = json.optLong("created_at", 0L),
+        approvedAt = json.optLong("approved_at", 0L),
+        revokedAt = json.optLong("revoked_at", 0L),
+        codeExpiresAt = json.optLong("code_expires_at", 0L)
+    )
+
     private fun isV1Health(json: JSONObject): Boolean {
         // Both APIs return service "kairo-api". Only the FASE 1 API exposes the
         // Ollama probe object with reachable/model_available; the Node API

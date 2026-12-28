@@ -5,12 +5,14 @@ import android.app.AlertDialog
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import android.os.SystemClock
 import android.provider.Settings
-import android.util.Log
 import android.text.InputType
-import android.view.inputmethod.EditorInfo
+import android.util.Log
 import android.view.View
+import android.view.inputmethod.EditorInfo
 import android.widget.Button
 import android.widget.EditText
 import android.widget.LinearLayout
@@ -25,16 +27,27 @@ import com.kairo.android.accessibility.KairoAccessibilityService
 import com.kairo.android.accessibility.KairoNotificationService
 import com.kairo.android.accessibility.ScreenContextProvider
 import com.kairo.android.ai.KairoAI
+import com.kairo.android.api.ApiMode
 import com.kairo.android.api.ApiResult
+import com.kairo.android.api.ChatMessage
 import com.kairo.android.api.ServerHealth
 import com.kairo.android.control.ActionDispatcher
 import com.kairo.android.control.ActionPolicy
 import com.kairo.android.control.ActionState
 import com.kairo.android.control.ActionStateMachine
+import com.kairo.android.control.AiIntentMapper
 import com.kairo.android.control.Authorization
 import com.kairo.android.control.Confirmation
+import com.kairo.android.control.ConversationState
+import com.kairo.android.control.ConversationStateMachine
+import com.kairo.android.control.KairoExecutionEngine
 import com.kairo.android.control.PendingAction
+import com.kairo.android.control.SharedPrefsActionPersistence
+import com.kairo.android.control.StructuredIntent
 import com.kairo.android.control.actions.AlarmTime
+import com.kairo.android.control.actions.SimInfo
+import com.kairo.android.control.actions.SimPolicy
+import com.kairo.android.control.actions.SimSelection
 import com.kairo.android.network.NetworkMonitor
 import com.kairo.android.ui.CoreOrbView
 import com.kairo.android.ui.OrbMode
@@ -53,6 +66,17 @@ data class BrainResult(
 
 class MainActivity : AppCompatActivity() {
 
+    private data class PendingCall(
+        val action: String,
+        val targetName: String,
+        val number: String,
+        val message: String,
+        val repeat: Boolean,
+        val fromVoice: Boolean,
+        val simSubscriptionId: Int? = null,
+        val simLabel: String = ""
+    )
+
     private lateinit var input: EditText
     private lateinit var historyText: TextView
     private lateinit var historyScroll: ScrollView
@@ -65,22 +89,41 @@ class MainActivity : AppCompatActivity() {
     private lateinit var stopButton: Button
     private lateinit var vpsButton: Button
     private lateinit var a11yButton: Button
+    private lateinit var simButton: Button
     private lateinit var orbView: CoreOrbView
     private lateinit var voice: VoiceController
     private lateinit var dispatcher: ActionDispatcher
     private lateinit var kairoAI: KairoAI
     private lateinit var networkMonitor: NetworkMonitor
+    private lateinit var actions: ActionStateMachine
+    private lateinit var engine: KairoExecutionEngine
+    private lateinit var conversationStore: ConversationStore
+    private val conversation = ConversationStateMachine()
     private val networkExecutor = Executors.newSingleThreadExecutor()
+    private val mainHandler = Handler(Looper.getMainLooper())
 
     private val historyLines = ArrayList<String>()
-    private val actions = ActionStateMachine()
+    private val chatMessages = ArrayList<ChatMessage>()
     private var lastReply = ""
     private var processing = false
     private var awaitingMessageFor: String? = null
     private var pendingContactAction: PendingAction? = null
+    private var pendingPhoneAction: PendingAction? = null
+    private var pendingCallRequest: PendingCall? = null
+    private var pendingCallPermission: PendingCall? = null
+    private var awaitingSimCall: PendingCall? = null
+    private var awaitingSims: List<SimInfo> = emptyList()
     private var pendingStartSession = false
+    private var pendingSimDialog = false
     private var actionJustFinished = false
     private var networkStartedAt = 0L
+    private var progressScheduled = false
+
+    private val slowProgress = Runnable {
+        if (processing && voice.isSessionActive) {
+            voice.speakProgress(getString(R.string.slow_progress))
+        }
+    }
 
     private val aiIntents = setOf(
         "CONVERSA",
@@ -111,10 +154,15 @@ class MainActivity : AppCompatActivity() {
         stopButton = findViewById(R.id.stopButton)
         vpsButton = findViewById(R.id.vpsButton)
         a11yButton = findViewById(R.id.a11yButton)
+        simButton = findViewById(R.id.simButton)
         orbView = findViewById(R.id.orbView)
 
         dispatcher = ActionDispatcher(this)
+        actions = ActionStateMachine(persistence = SharedPrefsActionPersistence(this))
+        engine = KairoExecutionEngine(dispatcher)
+        conversationStore = ConversationStore(this)
         kairoAI = KairoAI(this)
+        restoreConversation()
 
         voice = VoiceController(
             context = this,
@@ -145,6 +193,7 @@ class MainActivity : AppCompatActivity() {
         stopButton.setOnClickListener { interruptOrCancel() }
         vpsButton.setOnClickListener { showVpsDialog() }
         a11yButton.setOnClickListener { showAccessibilityDialog() }
+        simButton.setOnClickListener { showSimDialog() }
 
         if (android.os.Build.VERSION.SDK_INT >= 33 &&
             ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) !=
@@ -158,9 +207,21 @@ class MainActivity : AppCompatActivity() {
         }
         apiStatus.text = initialApiStatus()
         updateAccessibilityStatus()
+        showRestoredNotices()
         renderHistory()
         if (kairoAI.isConfigured()) {
             refreshApiHealth()
+        }
+        if (intent?.action == ACTION_END_SESSION) {
+            endVoiceSession("Sessao terminada.")
+        }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        if (intent.action == ACTION_END_SESSION) {
+            endVoiceSession("Sessao terminada.")
         }
     }
 
@@ -181,10 +242,44 @@ class MainActivity : AppCompatActivity() {
 
     override fun onDestroy() {
         super.onDestroy()
+        mainHandler.removeCallbacks(slowProgress)
         networkMonitor.stop()
-        voice.destroy()
-        kairoAI.cancel()
+        if (::voice.isInitialized) voice.destroy()
+        KairoVoiceService.stop(this)
+        if (::kairoAI.isInitialized) kairoAI.cancel()
         networkExecutor.shutdownNow()
+    }
+
+    // ---------- restore and persistence ----------
+
+    private fun restoreConversation() {
+        val saved = conversationStore.load()
+        if (saved.isEmpty()) return
+        chatMessages.addAll(saved)
+        for (message in saved) {
+            val speaker = if (message.role == "user") "Voce" else "KAIRO"
+            historyLines.add("$speaker: ${message.content}")
+        }
+        lastReply = saved.lastOrNull { it.role == "assistant" }?.content.orEmpty()
+        kairoAI.seedHistory(saved)
+    }
+
+    private fun showRestoredNotices() {
+        val notice = when {
+            actions.recoveredInterrupted ->
+                "A aplicacao foi reiniciada durante uma acao. Nao repeti a acao automaticamente. Confirme no Android se ficou concluida."
+            actions.recoveredExpired ->
+                "A confirmacao pendente expirou. Nao executei a acao."
+            else -> ""
+        }
+        if (notice.isNotEmpty()) {
+            appendHistory("KAIRO", notice)
+            lastReply = notice
+        }
+        if (actions.hasPendingConfirmation()) {
+            val pending = actions.pending
+            setStatus("A aguardar confirmacao: ${pending?.action ?: ""}")
+        }
     }
 
     // ---------- conversation flow ----------
@@ -205,11 +300,7 @@ class MainActivity : AppCompatActivity() {
         }
 
         if (ActionPolicy.isEndSessionCommand(clean)) {
-            actions.reset()
-            awaitingMessageFor = null
-            pendingContactAction = null
-            actionJustFinished = false
-            voice.endSession("Sessao terminada.")
+            endVoiceSession("Sessao terminada.")
             return
         }
 
@@ -230,6 +321,48 @@ class MainActivity : AppCompatActivity() {
             return
         }
 
+        awaitingSimCall?.let { call ->
+            if (ActionPolicy.classifyConfirmation(clean) == Confirmation.NO) {
+                awaitingSimCall = null
+                awaitingSims = emptyList()
+                actionJustFinished = false
+                respond("Chamada cancelada.")
+                return
+            }
+            val chosen = SimPolicy.parseChoice(clean, awaitingSims)
+            if (chosen == null) {
+                respond(SimPolicy.question(awaitingSims))
+                return
+            }
+            val allSims = awaitingSims
+            awaitingSimCall = null
+            awaitingSims = emptyList()
+            requestCallPermissionAndPrepare(
+                call.copy(
+                    simSubscriptionId = chosen.subscriptionId,
+                    simLabel = SimPolicy.label(chosen, allSims)
+                )
+            )
+            return
+        }
+
+        // Voice playback commands are handled locally and never clear a
+        // pending confirmation by accident.
+        if (ActionPolicy.isRepeatCommand(clean)) {
+            repeatLastReply()
+            return
+        }
+        if (ActionPolicy.isStopSpeakingCommand(clean) ||
+            (ActionPolicy.normalize(clean) == "para" && !actions.hasPendingConfirmation())
+        ) {
+            voice.interruptSpeaking()
+            return
+        }
+        if (ActionPolicy.isContinueCommand(clean) && !actions.hasPendingConfirmation()) {
+            voice.continueSpeaking()
+            return
+        }
+
         // Pending actions and confirmations are handled locally, never by
         // the VPS, and a confirmation runs the action at most once.
         val confirmation = ActionPolicy.classifyConfirmation(clean)
@@ -237,14 +370,7 @@ class MainActivity : AppCompatActivity() {
             when (confirmation) {
                 Confirmation.YES -> {
                     when (val auth = actions.authorize()) {
-                        is Authorization.Confirmed -> {
-                            executeAndRespond(
-                                auth.pending.action,
-                                auth.pending.target,
-                                auth.pending.message,
-                                auth.pending.repeat
-                            )
-                        }
+                        is Authorization.Confirmed -> executeAndRespond(auth.pending)
                         is Authorization.Expired -> {
                             actionJustFinished = false
                             respond("A confirmacao expirou. Nao executei a acao.")
@@ -292,9 +418,28 @@ class MainActivity : AppCompatActivity() {
             handleLocalAction(result)
             return
         }
+        // After a process restart the Python context is empty. If the user
+        // asks how long is left, read the real stored alarms instead of
+        // sending the question to the VPS.
+        if (result.kind == "ASK_CLARIFICATION" &&
+            result.text.startsWith("Quanto tempo falta")
+        ) {
+            executeDirect("ALARM_REMAINING", "proximo", "")
+            return
+        }
         if (result.intent in aiIntents) {
-            // A general question after an action starts a fresh topic.
-            requestAi(clean, newTopic = actionJustFinished)
+            // In the FASE 1 API, let the AI suggest an allowed structured
+            // intent first. The local brain already handled every direct
+            // command, so this only runs for ambiguous requests.
+            val tryAiIntent = result.intent == "AMBIGUA" &&
+                kairoAI.isConfigured() && kairoAI.hasToken() &&
+                kairoAI.mode() == ApiMode.V1 && networkMonitor.isOnline()
+            if (tryAiIntent) {
+                requestAiIntent(clean, newTopic = actionJustFinished)
+            } else {
+                // A general question after an action starts a fresh topic.
+                requestAi(clean, newTopic = actionJustFinished)
+            }
             return
         }
         actionJustFinished = false
@@ -321,7 +466,8 @@ class MainActivity : AppCompatActivity() {
                     fromVoice = voice.isSessionActive
                 )
             }
-            "SET_ALARM", "CANCEL_ALARM", "REPEAT_ALARM" -> {
+            "SET_ALARM", "CANCEL_ALARM", "REPEAT_ALARM",
+            "SET_TIMER", "CANCEL_TIMER" -> {
                 prepareConfirmation(
                     action = action,
                     target = result.target,
@@ -330,20 +476,40 @@ class MainActivity : AppCompatActivity() {
                     repeat = result.repeat
                 )
             }
-            else -> executeAndRespond(action, result.target, result.message, result.repeat)
+            "GET_SIM_INFO" -> {
+                if (!dispatcher.hasPhoneStatePermission()) {
+                    pendingPhoneAction = PendingAction(
+                        action = action,
+                        target = result.target,
+                        message = result.message,
+                        repeat = result.repeat,
+                        fromVoice = voice.isSessionActive
+                    )
+                    ActivityCompat.requestPermissions(
+                        this,
+                        arrayOf(Manifest.permission.READ_PHONE_STATE),
+                        REQ_PHONE_STATE
+                    )
+                    return
+                }
+                executeDirect(action, result.target, result.message, result.repeat)
+            }
+            else -> executeDirect(action, result.target, result.message, result.repeat)
         }
     }
 
     /**
-     * Resolve the recipient before asking for confirmation. No number is
-     * invented: a name is resolved only from the contacts provider.
+     * Prepare a confirmation. Calls additionally resolve the SIM and the
+     * CALL_PHONE permission before asking the final question.
      */
     private fun prepareConfirmation(
         action: String,
         target: String,
         message: String,
         fromVoice: Boolean,
-        repeat: Boolean = false
+        repeat: Boolean = false,
+        simSubscriptionId: Int? = null,
+        simLabel: String = ""
     ) {
         actionJustFinished = false
         if (action != "CALL" && action != "PREPARE_MESSAGE") {
@@ -358,7 +524,7 @@ class MainActivity : AppCompatActivity() {
                         AlarmTime.isPassedToday(parsed.first, parsed.second) ->
                             "As $target ja passaram hoje. Quer que eu crie o alarme para amanha as $target?"
                         repeat -> "Quer que eu crie o alarme todos os dias as $target?"
-                        else -> "Quer que eu crie o alarme as $target?"
+                        else -> "Confirmas um alarme para as $target?"
                     }
                 }
                 "CANCEL_ALARM" -> if (target == "todos") {
@@ -367,20 +533,29 @@ class MainActivity : AppCompatActivity() {
                     "Quer que eu cancele o alarme das $target?"
                 }
                 "REPEAT_ALARM" -> "Quer que eu repita o alarme das $target todos os dias?"
+                "SET_TIMER" -> {
+                    val seconds = target.toLongOrNull()
+                    if (seconds == null || seconds <= 0L) {
+                        respond("Nao consegui preparar: duracao invalida.")
+                        return
+                    }
+                    "Quer que eu crie um temporizador de ${formatDuration(seconds)}?"
+                }
+                "CANCEL_TIMER" -> "Quer que eu cancele o temporizador?"
                 else -> "Confirma esta acao?"
             }
-            val pending = PendingAction(
-                action = action,
-                target = target,
-                message = message,
-                repeat = repeat,
-                fromVoice = fromVoice
+            prepareOrRespond(
+                PendingAction(
+                    action = action,
+                    target = target,
+                    message = message,
+                    repeat = repeat,
+                    fromVoice = fromVoice,
+                    simSubscriptionId = simSubscriptionId,
+                    simLabel = simLabel
+                ),
+                question
             )
-            if (!actions.prepare(pending) || !actions.awaitConfirmation()) {
-                respond("Nao consegui preparar a acao. Tente novamente.")
-                return
-            }
-            respond(question)
             return
         }
         val resolved = dispatcher.resolveRecipient(target)
@@ -408,33 +583,148 @@ class MainActivity : AppCompatActivity() {
             return
         }
         val number = resolved.getOrNull() ?: target
-        val question = if (action == "CALL") {
-            "Vou abrir o discador com o numero $number. Confirma?"
-        } else {
-            val shown = if (message.length > 160) message.take(160) + "..." else message
-            "Vou preparar uma mensagem para $number: $shown. Confirma?"
+        if (action == "CALL") {
+            prepareCallFlow(
+                PendingCall(
+                    action = action,
+                    targetName = target,
+                    number = number,
+                    message = message,
+                    repeat = repeat,
+                    fromVoice = fromVoice
+                )
+            )
+            return
         }
-        val pending = PendingAction(
-            action = action,
-            target = number,
-            message = message,
-            repeat = repeat,
-            fromVoice = fromVoice
+        val shown = if (message.length > 160) message.take(160) + "..." else message
+        prepareOrRespond(
+            PendingAction(
+                action = action,
+                target = number,
+                message = message,
+                repeat = repeat,
+                fromVoice = fromVoice
+            ),
+            "Vou preparar uma mensagem para $number: $shown. Confirma?"
         )
+    }
+
+    private fun prepareCallFlow(call: PendingCall) {
+        if (!dispatcher.hasPhoneStatePermission()) {
+            pendingCallRequest = call
+            ActivityCompat.requestPermissions(
+                this,
+                arrayOf(Manifest.permission.READ_PHONE_STATE),
+                REQ_PHONE_STATE
+            )
+            return
+        }
+        val sims = dispatcher.simManager.activeSims().getOrElse { error ->
+            // Permission may have been revoked between check and query.
+            respond("Nao consegui ler os SIM: ${error.message ?: "erro"}.")
+            return
+        }
+        when (val selection = SimPolicy.choose(
+            sims,
+            dispatcher.simPreferences.preferredSubscriptionId()
+        )) {
+            is SimSelection.NoSim -> respond(selection.message)
+            is SimSelection.NeedsChoice -> {
+                awaitingSimCall = call
+                awaitingSims = selection.sims
+                respond(SimPolicy.question(selection.sims))
+            }
+            is SimSelection.Default -> requestCallPermissionAndPrepare(
+                call.copy(
+                    simSubscriptionId = null,
+                    simLabel = "SIM predefinido do Android"
+                )
+            )
+            is SimSelection.Selected -> requestCallPermissionAndPrepare(
+                call.copy(
+                    simSubscriptionId = selection.sim.subscriptionId,
+                    simLabel = SimPolicy.label(selection.sim, sims)
+                )
+            )
+        }
+    }
+
+    private fun requestCallPermissionAndPrepare(call: PendingCall) {
+        if (!dispatcher.hasCallPermission()) {
+            pendingCallPermission = call
+            ActivityCompat.requestPermissions(
+                this,
+                arrayOf(Manifest.permission.CALL_PHONE),
+                REQ_CALL_PHONE
+            )
+            return
+        }
+        prepareCallAction(call)
+    }
+
+    private fun prepareCallAction(call: PendingCall) {
+        val canCall = dispatcher.hasCallPermission()
+        val label = call.simLabel.ifBlank { "SIM predefinido do Android" }
+        val question = if (canCall) {
+            "Vou ligar para ${call.number} usando $label. Confirma?"
+        } else {
+            "Sem permissao para ligar directamente. Vou abrir o discador com o numero ${call.number}. Confirma?"
+        }
+        prepareOrRespond(
+            PendingAction(
+                action = "CALL",
+                target = call.number,
+                message = call.message,
+                repeat = call.repeat,
+                fromVoice = call.fromVoice,
+                simSubscriptionId = if (canCall) call.simSubscriptionId else null,
+                simLabel = if (canCall) label else ""
+            ),
+            question
+        )
+    }
+
+    private fun prepareDialFallback(call: PendingCall) {
+        prepareOrRespond(
+            PendingAction(
+                action = "CALL",
+                target = call.number,
+                message = call.message,
+                repeat = call.repeat,
+                fromVoice = call.fromVoice
+            ),
+            "Sem permissao para ligar directamente. Vou abrir o discador com o numero ${call.number}. Confirma?"
+        )
+    }
+
+    private fun prepareOrRespond(pending: PendingAction, question: String) {
         if (!actions.prepare(pending) || !actions.awaitConfirmation()) {
             respond("Nao consegui preparar a acao. Tente novamente.")
             return
         }
         respond(question)
+        conversation.transition(ConversationState.ACTION_PENDING)
     }
 
-    private fun executeAndRespond(
+    private fun executeDirect(
         action: String,
         target: String,
         message: String,
         repeat: Boolean = false
     ) {
-        if (!ActionPolicy.isAllowed(action)) {
+        executeAndRespond(
+            PendingAction(
+                action = action,
+                target = target,
+                message = message,
+                repeat = repeat,
+                fromVoice = voice.isSessionActive
+            )
+        )
+    }
+
+    private fun executeAndRespond(pending: PendingAction) {
+        if (!ActionPolicy.isAllowed(pending.action)) {
             if (actions.state == ActionState.EXECUTING ||
                 actions.state == ActionState.VERIFYING
             ) {
@@ -445,16 +735,27 @@ class MainActivity : AppCompatActivity() {
             return
         }
         val started = SystemClock.elapsedRealtime()
-        val execution = dispatcher.execute(action, target, message, repeat)
+        conversation.force(ConversationState.EXECUTING)
+        val intent = StructuredIntent(
+            action = pending.action,
+            target = pending.target,
+            message = pending.message,
+            repeat = pending.repeat,
+            simSubscriptionId = pending.simSubscriptionId,
+            simLabel = pending.simLabel,
+            requiresConfirmation = ActionPolicy.requiresConfirmation(pending.action),
+            source = if (pending.fromVoice) "voice" else "local"
+        )
+        val execution = engine.execute(intent, operationId = pending.id)
         if (actions.state == ActionState.EXECUTING) actions.markVerifying()
-        val reply = if (execution.isSuccess) {
+        val reply = if (execution.success) {
             if (actions.state == ActionState.EXECUTING ||
                 actions.state == ActionState.VERIFYING
             ) {
                 actions.complete()
             }
             actionJustFinished = true
-            execution.getOrNull() ?: "Feito."
+            execution.message.ifBlank { "Feito." }
         } else {
             if (actions.state == ActionState.EXECUTING ||
                 actions.state == ActionState.VERIFYING
@@ -462,12 +763,13 @@ class MainActivity : AppCompatActivity() {
                 actions.fail()
             }
             actionJustFinished = false
-            "Nao consegui, Senhor: ${execution.exceptionOrNull()?.message ?: "erro"}."
+            "Nao consegui, Senhor: ${execution.message}."
         }
         Log.d(
             "KAIRO-TIMING",
-            "action $action: ${SystemClock.elapsedRealtime() - started}ms"
+            "action ${pending.action}: ${SystemClock.elapsedRealtime() - started}ms"
         )
+        conversation.transition(ConversationState.SPEAKING)
         respond(reply)
     }
 
@@ -476,6 +778,7 @@ class MainActivity : AppCompatActivity() {
         lastReply = reply
         appendHistory("KAIRO", reply)
         renderHistory()
+        conversation.transition(ConversationState.SPEAKING)
         voice.reply(reply)
     }
 
@@ -497,6 +800,7 @@ class MainActivity : AppCompatActivity() {
         actionJustFinished = false
         networkStartedAt = SystemClock.elapsedRealtime()
         startProcessing(getString(R.string.thinking))
+        scheduleSlowProgress()
         networkExecutor.execute {
             val result = kairoAI.chat(text, context, newTopic)
             runOnUiThread {
@@ -509,6 +813,86 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private fun requestAiIntent(text: String, newTopic: Boolean) {
+        startProcessing(getString(R.string.thinking))
+        scheduleSlowProgress()
+        networkExecutor.execute {
+            val result = kairoAI.intent(text)
+            runOnUiThread {
+                mainHandler.removeCallbacks(slowProgress)
+                progressScheduled = false
+                processing = false
+                sendButton.isEnabled = true
+                val mapped = (result as? ApiResult.Success)?.value?.let { AiIntentMapper.map(it) }
+                if (mapped != null) {
+                    handleAiStructuredIntent(mapped)
+                } else {
+                    requestAi(text, newTopic)
+                }
+            }
+        }
+    }
+
+    private fun handleAiStructuredIntent(intent: StructuredIntent) {
+        val validation = engine.validate(intent)
+        if (validation != null) {
+            respond("Nao consegui executar o pedido da IA: $validation.")
+            return
+        }
+        val needsConfirmation = intent.requiresConfirmation ||
+            ActionPolicy.requiresConfirmation(intent.action)
+        if (needsConfirmation) {
+            if (intent.action == "CALL" || intent.action == "PREPARE_MESSAGE") {
+                prepareConfirmation(
+                    action = intent.action,
+                    target = intent.target,
+                    message = intent.message,
+                    fromVoice = voice.isSessionActive,
+                    repeat = intent.repeat
+                )
+            } else {
+                prepareConfirmation(
+                    action = intent.action,
+                    target = intent.target,
+                    message = intent.message,
+                    fromVoice = voice.isSessionActive,
+                    repeat = intent.repeat
+                )
+            }
+            return
+        }
+        if (intent.action == "GET_SIM_INFO" && !dispatcher.hasPhoneStatePermission()) {
+            pendingPhoneAction = PendingAction(
+                action = intent.action,
+                target = intent.target,
+                message = intent.message,
+                repeat = intent.repeat,
+                fromVoice = voice.isSessionActive
+            )
+            ActivityCompat.requestPermissions(
+                this,
+                arrayOf(Manifest.permission.READ_PHONE_STATE),
+                REQ_PHONE_STATE
+            )
+            return
+        }
+        executeAndRespond(
+            PendingAction(
+                action = intent.action,
+                target = intent.target,
+                message = intent.message,
+                repeat = intent.repeat,
+                fromVoice = voice.isSessionActive
+            )
+        )
+    }
+
+    private fun scheduleSlowProgress() {
+        if (progressScheduled) return
+        progressScheduled = true
+        mainHandler.postDelayed(slowProgress, SLOW_PROGRESS_MS)
+    }
+
     private fun screenContextFor(text: String): String? {
         if (!ScreenContextProvider.shouldAttachContext(text)) return null
         if (!KairoAccessibilityService.isEnabled(this)) return null
@@ -519,10 +903,13 @@ class MainActivity : AppCompatActivity() {
         processing = true
         sendButton.isEnabled = false
         setStatus(stateText)
+        conversation.transition(ConversationState.THINKING)
         orbView.setMode(OrbMode.THINKING)
     }
 
     private fun finishAi(result: ApiResult<com.kairo.android.api.ChatReply>, autoRetry: Boolean) {
+        mainHandler.removeCallbacks(slowProgress)
+        progressScheduled = false
         processing = false
         sendButton.isEnabled = true
         when (result) {
@@ -648,11 +1035,7 @@ class MainActivity : AppCompatActivity() {
 
     private fun toggleSession() {
         if (voice.isSessionActive) {
-            actions.reset()
-            awaitingMessageFor = null
-            pendingContactAction = null
-            actionJustFinished = false
-            voice.endSession("Sessao terminada.")
+            endVoiceSession("Sessao terminada.")
             return
         }
         if (!hasAudioPermission()) {
@@ -667,8 +1050,25 @@ class MainActivity : AppCompatActivity() {
         startVoiceSession()
     }
 
+    private fun endVoiceSession(message: String) {
+        actions.reset()
+        awaitingMessageFor = null
+        awaitingSimCall = null
+        awaitingSims = emptyList()
+        pendingContactAction = null
+        pendingPhoneAction = null
+        pendingCallRequest = null
+        pendingCallPermission = null
+        actionJustFinished = false
+        KairoVoiceService.stop(this)
+        voice.endSession(message)
+        conversation.reset()
+    }
+
     private fun startVoiceSession() {
         pendingStartSession = false
+        KairoVoiceService.start(this)
+        conversation.transition(ConversationState.LISTENING)
         voice.startSession { text -> handleUserInput(text) }
     }
 
@@ -697,18 +1097,46 @@ class MainActivity : AppCompatActivity() {
     private fun onVoiceState(state: String) {
         runOnUiThread {
             status.text = state
+            if (state.startsWith("Sessao terminada")) {
+                KairoVoiceService.stop(this)
+            }
             val active = if (::voice.isInitialized) voice.isSessionActive else false
             sessionButton.text = getString(
                 if (active) R.string.session_end else R.string.session_start
             )
             val mode = when {
-                state.startsWith("A ouvir") -> OrbMode.LISTENING
-                state.startsWith("A pensar") -> OrbMode.THINKING
-                state.startsWith("A falar") -> OrbMode.SPEAKING
-                active -> OrbMode.LISTENING
+                state.startsWith("A ouvir") -> {
+                    val next = if (actions.hasPendingConfirmation()) {
+                        ConversationState.ACTION_PENDING
+                    } else {
+                        ConversationState.LISTENING
+                    }
+                    conversation.transition(next)
+                    OrbMode.LISTENING
+                }
+                state.startsWith("A pensar") -> {
+                    conversation.transition(ConversationState.THINKING)
+                    OrbMode.THINKING
+                }
+                state.startsWith("A falar") -> {
+                    conversation.transition(ConversationState.SPEAKING)
+                    OrbMode.SPEAKING
+                }
+                active -> {
+                    conversation.transition(ConversationState.LISTENING)
+                    OrbMode.LISTENING
+                }
                 ::networkMonitor.isInitialized && !networkMonitor.isOnline() &&
-                    kairoAI.isConfigured() -> OrbMode.OFFLINE
-                else -> OrbMode.IDLE
+                    kairoAI.isConfigured() -> {
+                    conversation.transition(ConversationState.IDLE)
+                    OrbMode.OFFLINE
+                }
+                else -> {
+                    if (conversation.state != ConversationState.ERROR) {
+                        conversation.transition(ConversationState.IDLE)
+                    }
+                    OrbMode.IDLE
+                }
             }
             orbView.setMode(mode)
         }
@@ -752,6 +1180,40 @@ class MainActivity : AppCompatActivity() {
                     respond("Permissao de contactos negada. Indique o numero directamente.")
                 }
             }
+            REQ_PHONE_STATE -> {
+                val call = pendingCallRequest
+                val action = pendingPhoneAction
+                pendingCallRequest = null
+                pendingPhoneAction = null
+                if (granted) {
+                    if (call != null) prepareCallFlow(call)
+                    else if (action != null) executeAndRespond(action)
+                    else if (pendingSimDialog) {
+                        pendingSimDialog = false
+                        showSimDialog()
+                    }
+                } else {
+                    pendingSimDialog = false
+                    if (call != null) {
+                        respond("Permissao de telefone negada. Vou usar o SIM predefinido do Android.")
+                        requestCallPermissionAndPrepare(
+                            call.copy(
+                                simSubscriptionId = null,
+                                simLabel = "SIM predefinido do Android"
+                            )
+                        )
+                    } else if (action != null) {
+                        respond("Permissao de telefone negada. Nao posso ler os SIM.")
+                    }
+                }
+            }
+            REQ_CALL_PHONE -> {
+                val call = pendingCallPermission
+                pendingCallPermission = null
+                if (call == null) return
+                if (granted) prepareCallAction(call)
+                else prepareDialFallback(call)
+            }
         }
     }
 
@@ -781,8 +1243,13 @@ class MainActivity : AppCompatActivity() {
     // ---------- history and status ----------
 
     private fun appendHistory(speaker: String, text: String) {
-        historyLines.add("$speaker: ${text.trim()}")
+        val clean = text.trim()
+        historyLines.add("$speaker: $clean")
         while (historyLines.size > MAX_HISTORY_LINES) historyLines.removeAt(0)
+        val role = if (speaker == "Voce") "user" else "assistant"
+        chatMessages.add(ChatMessage(role, clean))
+        while (chatMessages.size > MAX_PERSISTED_MESSAGES) chatMessages.removeAt(0)
+        conversationStore.save(chatMessages)
     }
 
     private fun renderHistory() {
@@ -804,7 +1271,73 @@ class MainActivity : AppCompatActivity() {
         a11yStatus.text = getString(R.string.a11y_status_format, screen, notifications)
     }
 
+    private fun formatDuration(totalSeconds: Long): String {
+        val hours = totalSeconds / 3600
+        val minutes = (totalSeconds % 3600) / 60
+        val seconds = totalSeconds % 60
+        val parts = ArrayList<String>()
+        if (hours > 0) parts.add("$hours horas")
+        if (minutes > 0) parts.add("$minutes minutos")
+        if (seconds > 0 || parts.isEmpty()) parts.add("$seconds segundos")
+        return parts.joinToString(" e ")
+    }
+
     // ---------- dialogs ----------
+
+    private fun showSimDialog() {
+        if (!dispatcher.hasPhoneStatePermission()) {
+            pendingSimDialog = true
+            ActivityCompat.requestPermissions(
+                this,
+                arrayOf(Manifest.permission.READ_PHONE_STATE),
+                REQ_PHONE_STATE
+            )
+            return
+        }
+        val sims = dispatcher.simManager.activeSims().getOrElse { error ->
+            AlertDialog.Builder(this)
+                .setTitle("SIM para chamadas")
+                .setMessage("Nao consegui ler os SIM: ${error.message ?: "erro"}.")
+                .setPositiveButton(android.R.string.ok, null)
+                .show()
+            return
+        }
+        val labels = ArrayList<String>()
+        labels.add("Perguntar sempre que houver dois SIM")
+        labels.add("SIM predefinido do Android")
+        for ((index, sim) in sims.withIndex()) {
+            labels.add("SIM ${index + 1}: ${sim.displayName} (${sim.carrierName})")
+        }
+        val preferred = dispatcher.simPreferences.preferredSubscriptionId()
+        var checked = when (preferred) {
+            null -> 0
+            SimPolicy.DEFAULT_SIM -> 1
+            else -> sims.indexOfFirst { it.subscriptionId == preferred }.let {
+                if (it >= 0) it + 2 else 0
+            }
+        }
+        val dialog = AlertDialog.Builder(this)
+            .setTitle("SIM para chamadas")
+            .setSingleChoiceItems(labels.toTypedArray(), checked) { _, which ->
+                checked = which
+            }
+            .setNegativeButton(android.R.string.cancel, null)
+            .setPositiveButton("Guardar", null)
+            .create()
+        dialog.setOnShowListener {
+            dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
+                val value = when {
+                    checked == 0 -> null
+                    checked == 1 -> SimPolicy.DEFAULT_SIM
+                    else -> sims.getOrNull(checked - 2)?.subscriptionId
+                }
+                dispatcher.simPreferences.savePreferredSubscriptionId(value)
+                status.text = "Preferencia de SIM guardada."
+                dialog.dismiss()
+            }
+        }
+        dialog.show()
+    }
 
     private fun showVpsDialog() {
         val container = LinearLayout(this).apply {
@@ -884,9 +1417,14 @@ class MainActivity : AppCompatActivity() {
     }
 
     companion object {
+        const val ACTION_END_SESSION = "com.kairo.android.action.END_SESSION"
         private const val REQ_RECORD_AUDIO = 1001
         private const val REQ_READ_CONTACTS = 1002
         private const val REQ_POST_NOTIFICATIONS = 1003
+        private const val REQ_PHONE_STATE = 1004
+        private const val REQ_CALL_PHONE = 1005
         private const val MAX_HISTORY_LINES = 80
+        private const val MAX_PERSISTED_MESSAGES = 12
+        private const val SLOW_PROGRESS_MS = 2500L
     }
 }

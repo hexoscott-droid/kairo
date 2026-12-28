@@ -7,7 +7,9 @@ data class AlarmEntry(
     val id: Int,
     val hour: Int,
     val minute: Int,
-    val repeatDaily: Boolean = false
+    val repeatDaily: Boolean = false,
+    /** Real instant given to AlarmManager. 0 means a legacy entry. */
+    val triggerAtMillis: Long = 0L
 ) {
     val timeText: String get() = AlarmTime.format(hour, minute)
 }
@@ -28,7 +30,8 @@ interface AlarmBackend {
 
 /**
  * Alarm use cases: create, list, cancel, repeat and remaining time.
- * Pure logic; Android storage and AlarmManager are injected.
+ * Pure logic; Android storage and AlarmManager are injected. Remaining time
+ * is always calculated from the stored real trigger and the system clock.
  */
 class AlarmOperations(
     private val storage: AlarmStorage,
@@ -42,9 +45,9 @@ class AlarmOperations(
         }
         val existing = storage.load()
         val nextId = (existing.maxOfOrNull { it.id } ?: 0) + 1
-        val entry = AlarmEntry(nextId, hour, minute, repeatDaily)
         val now = clock()
         val triggerAt = AlarmTime.nextTriggerMillis(hour, minute, now, timeZone())
+        val entry = AlarmEntry(nextId, hour, minute, repeatDaily, triggerAt)
         if (!backend.schedule(entry, triggerAt)) {
             return Result.failure(Exception("o Android nao confirmou a criacao do alarme"))
         }
@@ -53,7 +56,7 @@ class AlarmOperations(
         storage.save(remaining + entry)
         val repeatText = if (repeatDaily) " Vai repetir todos os dias." else ""
         return Result.success(
-            "Alarme criado para as ${entry.timeText}.$repeatText " +
+            "Alarme agendado para as ${entry.timeText}.$repeatText " +
                 AlarmTime.describeRemaining(triggerAt, now)
         )
     }
@@ -66,14 +69,17 @@ class AlarmOperations(
         val now = clock()
         val zone = timeZone()
         val parts = alarms
-            .map { entry ->
-                entry to AlarmTime.nextTriggerMillis(entry.hour, entry.minute, now, zone)
+            .mapNotNull { entry ->
+                effectiveTrigger(entry, now, zone)?.let { trigger -> entry to trigger }
             }
             .sortedBy { it.second }
             .map { (entry, trigger) ->
                 val repeat = if (entry.repeatDaily) ", todos os dias" else ""
                 "${entry.timeText}$repeat: ${AlarmTime.describeRemaining(trigger, now)}"
             }
+        if (parts.isEmpty()) {
+            return Result.success("Nao ha alarmes ativos criados pelo KAIRO neste dispositivo.")
+        }
         return Result.success("Alarmes criados pelo KAIRO: ${parts.joinToString("; ")}.")
     }
 
@@ -82,10 +88,12 @@ class AlarmOperations(
         if (alarms.isEmpty()) {
             return Result.failure(Exception("nao ha alarmes criados pelo KAIRO"))
         }
-        val entry = resolveEntry(alarms, target)
-            ?: return Result.failure(Exception("nao encontrei o alarme pedido"))
         val now = clock()
-        val trigger = AlarmTime.nextTriggerMillis(entry.hour, entry.minute, now, timeZone())
+        val zone = timeZone()
+        val entry = resolveEntry(alarms, target, now, zone)
+            ?: return Result.failure(Exception("nao encontrei o alarme pedido"))
+        val trigger = effectiveTrigger(entry, now, zone)
+            ?: return Result.failure(Exception("esse alarme ja terminou"))
         return Result.success(
             "Para as ${entry.timeText}: ${AlarmTime.describeRemaining(trigger, now)}"
         )
@@ -96,11 +104,13 @@ class AlarmOperations(
         if (alarms.isEmpty()) {
             return Result.failure(Exception("nao ha alarmes criados pelo KAIRO"))
         }
+        val now = clock()
+        val zone = timeZone()
         val norm = target.trim().lowercase(Locale.ROOT)
         val selected: List<AlarmEntry> = if (norm == "todos" || norm == "tudo") {
             alarms
         } else {
-            listOfNotNull(resolveEntry(alarms, target))
+            listOfNotNull(resolveEntry(alarms, target, now, zone))
         }
         if (selected.isEmpty()) {
             return Result.failure(Exception("nao encontrei o alarme pedido"))
@@ -129,11 +139,12 @@ class AlarmOperations(
         if (alarms.isEmpty()) {
             return Result.failure(Exception("nao ha alarmes criados pelo KAIRO"))
         }
-        val entry = resolveEntry(alarms, target)
-            ?: return Result.failure(Exception("nao encontrei o alarme pedido"))
-        val updated = entry.copy(repeatDaily = true)
         val now = clock()
-        val trigger = AlarmTime.nextTriggerMillis(updated.hour, updated.minute, now, timeZone())
+        val zone = timeZone()
+        val entry = resolveEntry(alarms, target, now, zone)
+            ?: return Result.failure(Exception("nao encontrei o alarme pedido"))
+        val trigger = AlarmTime.nextTriggerMillis(entry.hour, entry.minute, now, zone)
+        val updated = entry.copy(repeatDaily = true, triggerAtMillis = trigger)
         if (!backend.schedule(updated, trigger)) {
             return Result.failure(Exception("o Android nao confirmou a repeticao do alarme"))
         }
@@ -144,14 +155,34 @@ class AlarmOperations(
         )
     }
 
-    private fun resolveEntry(alarms: List<AlarmEntry>, target: String): AlarmEntry? {
+    /** Real next trigger, or null when a one-shot alarm has already fired. */
+    private fun effectiveTrigger(entry: AlarmEntry, now: Long, zone: TimeZone): Long? {
+        if (entry.triggerAtMillis > 0L) {
+            if (entry.triggerAtMillis > now) return entry.triggerAtMillis
+            return if (entry.repeatDaily) {
+                AlarmTime.nextTriggerMillis(entry.hour, entry.minute, now, zone)
+            } else {
+                null
+            }
+        }
+        // Legacy entries without a stored trigger: use the real next time.
+        return AlarmTime.nextTriggerMillis(entry.hour, entry.minute, now, zone)
+    }
+
+    private fun resolveEntry(
+        alarms: List<AlarmEntry>,
+        target: String,
+        now: Long,
+        zone: TimeZone
+    ): AlarmEntry? {
         val norm = target.trim().lowercase(Locale.ROOT)
         if (norm.isEmpty() || norm == "proximo" || norm == "next" || norm == "proximo alarme") {
-            val now = clock()
-            val zone = timeZone()
-            return alarms.minByOrNull {
-                AlarmTime.nextTriggerMillis(it.hour, it.minute, now, zone)
-            }
+            return alarms
+                .mapNotNull { entry ->
+                    effectiveTrigger(entry, now, zone)?.let { trigger -> entry to trigger }
+                }
+                .minByOrNull { it.second }
+                ?.first
         }
         val parsed = AlarmTime.parse(norm) ?: return null
         return alarms.firstOrNull { it.hour == parsed.first && it.minute == parsed.second }

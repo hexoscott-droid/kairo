@@ -140,6 +140,77 @@ _ALARM_REMAINING_RES = [
     re.compile(r"^(?:quanto\s+tempo\s+)?(?:para|ate)\s+(?:o\s+)?alarme$"),
 ]
 _FOLLOW_UP_NOW_RE = re.compile(r"^(?:e\s+)?(?:agora|entao|depois)$")
+
+# KAIRO 2.0 local modules: timers, SIMs, system settings, multimedia and
+# connectivity. All are real Android operations; nothing is simulated.
+_SETTINGS_TARGETS = (
+    "wifi", "wi-fi", "bluetooth", "som", "volume", "ecra", "brilho",
+    "localizacao", "gps", "bateria", "acessibilidade", "notificacoes",
+    "rede movel", "dados moveis", "idioma", "aplicacoes", "definicoes",
+)
+_SETTINGS_RE = re.compile(
+    r"^(?:abre|abrir|mostra|mostrar|vai para|entra em|entra no|entra na)\s+"
+    r"(?:(?:as|os|a|o)\s+)?(?:definicoes|configuracoes|settings)"
+    r"(?:\s+(?:de|do|da)\s+(.+))?$"
+)
+_SETTINGS_SHORT_RE = re.compile(
+    r"^(?:abre|abrir|mostra|mostrar|vai para|entra em|entra no|entra na)\s+"
+    r"(?:(?:as|os|a|o)\s+)?((?:" + "|".join(_SETTINGS_TARGETS) + r"))$"
+)
+_TIMER_SET_RE = re.compile(
+    r"^(?:(?:cria(?:r)?|cria-me|poe(?:r)?|poe-me|define(?:r)?|define-me|marca(?:r)?|"
+    r"inicia(?:r)?|liga(?:r)?)\s+)?(?:um\s+)?temporizador\s+"
+    r"(?:de\s+|para\s+)?(\d+)\s*(segundos?|s|minutos?|min|m|horas?|h)$"
+)
+_TIMER_LIST_RE = re.compile(
+    r"^(?:(?:que|quais)\s+(?:(?:os|as)\s+)?(?:meus\s+)?temporizadores(?:\s+tenho)?|"
+    r"(?:mostra(?:r)?|mostra-me|consulta(?:r)?|ver|lista(?:r)?)\s+"
+    r"(?:(?:os|as)\s+)?(?:meus\s+)?temporizadores|temporizadores|os meus temporizadores)$"
+)
+_TIMER_CANCEL_RE = re.compile(
+    r"^(?:cancela(?:r)?|cancela-me|apaga(?:r)?|elimina(?:r)?|remove(?:r)?|"
+    r"desliga(?:r)?|para(?:r)?)\s+(?:(?:o|os|a|as)\s+)?(?:meu\s+)?temporizador(?:es)?"
+    r"(?:\s+(?:numero\s+)?(\d+|todos|tudo))?$"
+)
+_SIM_INFO_RE = re.compile(
+    r"^(?:(?:que|quais|quantos)\s+sim(?:s)?\s+(?:tenho|estao ativos|activos|existem)|"
+    r"(?:mostra(?:r)?|mostra-me|diz-me|lista(?:r)?|ver)\s+"
+    r"(?:(?:os|as)\s+)?(?:meus\s+)?sim(?:s)?(?:\s+(?:ativos|activos))?|"
+    r"(?:os\s+)?meus\s+sim(?:s)?|sim ativos|sim activos|informacao dos sim|cartoes sim)$"
+)
+_VOLUME_GET_RE = re.compile(
+    r"^(?:qual\s+e\s+o\s+volume|que\s+volume\s+esta|como\s+esta\s+o\s+volume|"
+    r"mostra(?:r)?\s+o\s+volume|diz-me\s+o\s+volume)$"
+)
+_VOLUME_SET_RE = re.compile(
+    r"^(?:(?:aumenta(?:r)?|sobe(?:r)?|subir)\s+(?:o\s+)?(?:volume|som)|"
+    r"(?:baixa(?:r)?|diminui(?:r)?|desce(?:r)?)\s+(?:o\s+)?(?:volume|som)|"
+    r"(?:silencia(?:r)?|silencia-te|cortar?)\s*(?:o\s+)?(?:som|volume)?|"
+    r"modo\s+silencio|"
+    r"(?:poe(?:r)?|define(?:r)?|mete(?:r)?)\s+(?:o\s+)?(?:volume|som)\s+(?:a|em|para)?\s*(\d{1,3}|maximo|normal|tocar|silencio)|"
+    r"volume\s+(?:a|em|para)?\s*(\d{1,3}|maximo|normal|tocar|silencio)|"
+    r"(?:volume\s+)?(?:no\s+)?maximo)$"
+)
+_MEDIA_PAUSE_RE = re.compile(
+    r"^(?:pausa(?:r)?|para(?:r)?|suspende(?:r)?)\s+(?:a\s+)?(?:musica|reproducao|video|som)$"
+)
+_MEDIA_PLAY_RE = re.compile(
+    r"^(?:continua(?:r)?|toca(?:r)?|retoma(?:r)?|inicia(?:r)?)\s+(?:a\s+)?(?:musica|reproducao|video)$"
+)
+_MEDIA_NEXT_RE = re.compile(
+    r"^(?:(?:proxima|seguinte|outra)\s+(?:musica|faixa|cancao)|"
+    r"(?:passa(?:r)?|avanca(?:r)?)\s+(?:a\s+)?(?:musica|faixa|cancao))$"
+)
+_MEDIA_PREVIOUS_RE = re.compile(
+    r"^(?:(?:musica|faixa|cancao)\s+(?:anterior|de tras)|"
+    r"(?:volta(?:r)?|retrocede(?:r)?)\s+(?:a\s+)?(?:musica|faixa|cancao))$"
+)
+_CONNECTIVITY_RE = re.compile(
+    r"^(?:tenho\s+(?:internet|wifi|wi-fi|rede|ligacao)|"
+    r"estou\s+ligado\s+a\s+(?:internet|rede)|"
+    r"(?:qual\s+e\s+|como\s+esta\s+)?(?:o\s+)?(?:estado\s+da\s+)?(?:rede|ligacao|conectividade|internet)|"
+    r"estado\s+da\s+(?:rede|ligacao|conectividade))$"
+)
 _NEWS_RE = re.compile(
     r"\b(?:noticias?|novidades|ultimas\s+noticias|o\s+que\s+ha\s+de\s+novo|"
     r"o\s+que\s+se\s+passa\s+no\s+mundo)\b"
@@ -318,6 +389,61 @@ def classify(text, context=None):
         return Classified(COMANDO_ANDROID, 0.95, text, {"action": "GO_BACK", "target": ""})
     if _GO_HOME_RE.match(plain):
         return Classified(COMANDO_ANDROID, 0.95, text, {"action": "GO_HOME", "target": ""})
+
+    # KAIRO 2.0 local modules. Checked before app opening so system settings
+    # and media commands are never mistaken for app names.
+    if _SIM_INFO_RE.match(plain):
+        return Classified(COMANDO_ANDROID, 0.92, text, {"action": "GET_SIM_INFO", "target": ""})
+    if _CONNECTIVITY_RE.match(plain):
+        return Classified(COMANDO_ANDROID, 0.92, text, {"action": "GET_CONNECTIVITY", "target": ""})
+    m = _SETTINGS_RE.match(plain)
+    if m:
+        target = (m.group(1) or "definicoes").strip().replace("wi-fi", "wifi")
+        return Classified(COMANDO_ANDROID, 0.92, text, {"action": "OPEN_SETTINGS", "target": target})
+    m = _SETTINGS_SHORT_RE.match(plain)
+    if m:
+        return Classified(COMANDO_ANDROID, 0.92, text, {"action": "OPEN_SETTINGS", "target": m.group(1).replace("wi-fi", "wifi")})
+    if _VOLUME_GET_RE.match(plain):
+        return Classified(COMANDO_ANDROID, 0.92, text, {"action": "GET_VOLUME", "target": ""})
+    m = _VOLUME_SET_RE.match(plain)
+    if m:
+        raw_volume = next((g for g in m.groups() if g), "") if m.groups() else ""
+        if raw_volume == "":
+            if plain.startswith("aumenta") or plain.startswith("sobe") or plain.startswith("subir"):
+                raw_volume = "aumentar"
+            elif plain.startswith("baixa") or plain.startswith("diminui") or plain.startswith("desce"):
+                raw_volume = "baixar"
+            elif "silencia" in plain or "corta" in plain or "silencio" in plain:
+                raw_volume = "silenciar"
+            else:
+                raw_volume = "maximo"
+        return Classified(COMANDO_ANDROID, 0.92, text, {"action": "SET_VOLUME", "target": raw_volume})
+    if _MEDIA_PAUSE_RE.match(plain):
+        return Classified(COMANDO_ANDROID, 0.92, text, {"action": "MEDIA_PAUSE", "target": ""})
+    if _MEDIA_PLAY_RE.match(plain):
+        return Classified(COMANDO_ANDROID, 0.92, text, {"action": "MEDIA_PLAY", "target": ""})
+    if _MEDIA_NEXT_RE.match(plain):
+        return Classified(COMANDO_ANDROID, 0.92, text, {"action": "MEDIA_NEXT", "target": ""})
+    if _MEDIA_PREVIOUS_RE.match(plain):
+        return Classified(COMANDO_ANDROID, 0.92, text, {"action": "MEDIA_PREVIOUS", "target": ""})
+    m = _TIMER_SET_RE.match(plain)
+    if m:
+        amount = int(m.group(1))
+        unit = m.group(2)
+        factor = 1
+        if unit.startswith("min") or unit == "m":
+            factor = 60
+        elif unit.startswith("h"):
+            factor = 3600
+        seconds = amount * factor
+        if seconds > 0:
+            return Classified(COMANDO_ANDROID, 0.92, text, {"action": "SET_TIMER", "target": str(seconds)})
+    if _TIMER_LIST_RE.match(plain):
+        return Classified(COMANDO_ANDROID, 0.92, text, {"action": "LIST_TIMERS", "target": ""})
+    m = _TIMER_CANCEL_RE.match(plain)
+    if m:
+        target = m.group(1) if m.group(1) else "proximo"
+        return Classified(COMANDO_ANDROID, 0.92, text, {"action": "CANCEL_TIMER", "target": target})
 
     m = _CALL_PREP_RE.match(plain)
     if m:

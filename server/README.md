@@ -156,6 +156,17 @@ Protegido. Devolve dados do dispositivo e limites. Nunca devolve tokens nem hash
 }
 ```
 
+### Emparelhamento seguro entre dispositivos
+
+Cada dispositivo tem de autorizar o emparelhamento. O dispositivo que inicia recebe um código de 6 dígitos, válido 10 minutos e de uso único; o outro telefone introduz o código para aprovar. O servidor guarda só o hash do código e nunca devolve tokens de outro dispositivo. Qualquer um dos dois lados pode revogar.
+
+- `POST /api/v1/pairing/request` (protegido). Corpo `{}` ou `{"target_device_id": "device-002"}`. Resposta 201 com `pairing_id`, `code` e `expires_at`.
+- `POST /api/v1/pairing/approve` (protegido). Corpo `{"code": "123456"}`. O próprio dispositivo que pediu não pode aprovar. Cinco códigos errados bloqueiam tentativas durante 10 minutos.
+- `GET /api/v1/pairing` (protegido). Lista os emparelhamentos em que o dispositivo é parte, com `peer_device_id`, `peer_device_name` e `status` (`pending`, `active`, `expired`, `revoked`).
+- `POST /api/v1/pairing/revoke` (protegido). Corpo `{"pairing_id": "..."}`. Só o requerente ou o aprovador podem revogar.
+
+Isto prepara a relação segura entre telefones. Ainda não existe execução remota de acções: qualquer controlo futuro terá de exigir autorização explícita e revogável em cada pedido.
+
 ## Segurança
 
 - O registo fica desactivado se `KAIRO_REGISTRATION_KEY` não estiver definida.

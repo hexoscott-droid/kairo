@@ -1,18 +1,22 @@
 package com.kairo.android.voice
 
 import android.content.Context
+import com.kairo.android.control.ActionPolicy
 import com.kairo.android.voice.stt.SpeechRecognizerManager
 import com.kairo.android.voice.tts.TextToSpeechManager
 
 /**
  * Continuous voice session:
  * tap once -> listen -> detect pause -> think -> speak -> listen again.
- * The session ends only by the main button or a spoken end command.
+ * The session ends only by the main button, a spoken end command or a
+ * foreground-service stop.
  *
  * Recognition, speech and scheduling are injected so the session logic can
  * be tested without Android. No two replies are spoken at the same time:
  * a new reply stops the previous utterance and stale completion callbacks
- * are ignored.
+ * are ignored. While KAIRO speaks, an optional second recognizer listens for
+ * the user; recognised words that are not an echo of KAIRO's own speech stop
+ * the speech immediately and are handled as the next user turn.
  */
 class VoiceController(
     private val stt: VoiceInput,
@@ -40,12 +44,14 @@ class VoiceController(
     private var onUtteranceHandler: ((String) -> Unit)? = null
     private var sessionActive = false
     private var awaitingReply = false
+    private var speaking = false
     private var sessionGeneration = 0
     private var listenGeneration = 0
     private var speakGeneration = 0
     private var consecutiveErrors = 0
     private var listenStartedAt = 0L
     private var speakStartedAt = 0L
+    private var lastReplyText = ""
 
     val isSessionActive: Boolean get() = sessionActive
 
@@ -63,8 +69,10 @@ class VoiceController(
         speakGeneration++
         sessionActive = true
         awaitingReply = false
+        speaking = false
         consecutiveErrors = 0
         onUtteranceHandler = onUtterance
+        stt.stopBargeIn()
         tts.stop()
         beginListening()
     }
@@ -72,10 +80,12 @@ class VoiceController(
     fun endSession(stateText: String = "Sessao terminada.") {
         sessionActive = false
         awaitingReply = false
+        speaking = false
         sessionGeneration++
         listenGeneration++
         speakGeneration++
         onUtteranceHandler = null
+        stt.stopBargeIn()
         stt.cancel()
         tts.stop()
         onStateChange(stateText)
@@ -85,6 +95,7 @@ class VoiceController(
         val session = sessionGeneration
         val listen = ++listenGeneration
         awaitingReply = false
+        speaking = false
         if (!sessionActive || session != sessionGeneration) return
         if (!stt.isAvailable()) {
             onStateChange("Reconhecimento de voz indisponivel neste dispositivo.")
@@ -183,6 +194,8 @@ class VoiceController(
         awaitingReply = true
         listenGeneration++
         val speak = ++speakGeneration
+        speaking = true
+        stt.stopBargeIn()
         tts.stop()
         onStateChange("A falar...")
         speakStartedAt = now()
@@ -191,10 +204,42 @@ class VoiceController(
                 if (!sessionActive || session != sessionGeneration || speak != speakGeneration) {
                     return@post
                 }
+                speaking = false
+                stt.stopBargeIn()
                 onTiming("tts", elapsedMs(speakStartedAt))
                 awaitingReply = false
                 onStateChange("Pronto")
                 beginListening()
+            }
+        }
+        if (sessionActive && session == sessionGeneration && speak == speakGeneration &&
+            speaking && text.isNotBlank()
+        ) {
+            startBargeIn(session, speak, text)
+        }
+    }
+
+    private fun startBargeIn(session: Int, speak: Int, spokenText: String) {
+        stt.startBargeIn { candidate ->
+            if (!speaking || !sessionActive || session != sessionGeneration ||
+                speak != speakGeneration
+            ) {
+                // Stale callback after the reply finished or was interrupted.
+            } else if (looksLikeEcho(candidate, spokenText)) {
+                // KAIRO heard its own voice; keep speaking.
+            } else {
+                // The user started speaking: stop speech immediately and treat
+                // the recognised words as the next user turn.
+                speaking = false
+                speakGeneration++
+                stt.stopBargeIn()
+                tts.stop()
+                awaitingReply = true
+                listenGeneration++
+                consecutiveErrors = 0
+                onTranscript(candidate)
+                onStateChange("A pensar...")
+                onUtteranceHandler?.invoke(candidate)
             }
         }
     }
@@ -204,6 +249,8 @@ class VoiceController(
             onStateChange("Pronto")
             return
         }
+        speaking = false
+        stt.stopBargeIn()
         val speak = ++speakGeneration
         tts.stop()
         onStateChange("A falar...")
@@ -223,7 +270,29 @@ class VoiceController(
             if (sessionActive) beginListening() else onStateChange("Pronto")
             return
         }
+        lastReplyText = text
         if (sessionActive) speakAndResume(text) else speakOnce(text)
+    }
+
+    /**
+     * Short status speech while a slow VPS request is still running. It does
+     * not start listening and is replaced cleanly by the final reply.
+     */
+    fun speakProgress(text: String) {
+        if (text.isBlank()) return
+        speaking = false
+        stt.stopBargeIn()
+        val speak = ++speakGeneration
+        tts.stop()
+        onStateChange("A falar...")
+        speakStartedAt = now()
+        tts.speak(text) {
+            scheduler.post {
+                if (speak != speakGeneration) return@post
+                onTiming("tts", elapsedMs(speakStartedAt))
+                onStateChange(if (sessionActive) "A pensar..." else "Pronto")
+            }
+        }
     }
 
     /** Repeat the last reply, then resume listening if a session is active. */
@@ -231,12 +300,23 @@ class VoiceController(
         reply(text)
     }
 
+    /** Continue after the user stopped KAIRO's speech (from the beginning). */
+    fun continueSpeaking() {
+        if (lastReplyText.isBlank()) {
+            onStateChange("Nao ha resposta para continuar.")
+            return
+        }
+        reply(lastReplyText)
+    }
+
     /**
      * Stop the current KAIRO speech and listen again when a session is active.
      * This is the user interrupting the assistant, not cancelling a request.
      */
     fun interruptSpeaking() {
+        speaking = false
         speakGeneration++
+        stt.stopBargeIn()
         tts.stop()
         if (sessionActive) {
             awaitingReply = false
@@ -264,9 +344,12 @@ class VoiceController(
 
     fun destroy() {
         sessionActive = false
+        awaitingReply = false
+        speaking = false
         sessionGeneration++
         listenGeneration++
         speakGeneration++
+        stt.stopBargeIn()
         stt.destroy()
         tts.destroy()
     }
@@ -289,5 +372,22 @@ class VoiceController(
         private const val ERROR_NO_MATCH = 7
         private const val ERROR_RECOGNIZER_BUSY = 8
         private const val ERROR_INSUFFICIENT_PERMISSIONS = 9
+
+        /**
+         * True when the candidate text is only KAIRO's own speech picked up
+         * by the microphone. At most a quarter of meaningful words may be new.
+         */
+        fun looksLikeEcho(candidate: String, spoken: String): Boolean {
+            val c = ActionPolicy.normalize(candidate)
+            val s = ActionPolicy.normalize(spoken)
+            if (c.isEmpty()) return true
+            if (s.isEmpty()) return false
+            if (s.contains(c)) return true
+            val spokenWords = s.split(" ").filter { it.length > 1 }.toSet()
+            val words = c.split(" ").filter { it.length > 1 }
+            if (words.isEmpty()) return false
+            val novel = words.count { it !in spokenWords }
+            return novel <= words.size / 4
+        }
     }
 }

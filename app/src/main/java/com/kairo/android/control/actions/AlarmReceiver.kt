@@ -12,7 +12,11 @@ import android.os.Build
 import androidx.core.app.NotificationCompat
 import java.util.TimeZone
 
-/** Fires when a KAIRO alarm reaches its time. Reschedules repeating alarms. */
+/**
+ * Fires when a KAIRO alarm reaches its time. A one-shot alarm is removed from
+ * storage so "quanto falta" never reports it again as tomorrow's alarm.
+ * Repeating alarms are rescheduled with their new real trigger.
+ */
 class AlarmReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent?) {
         if (intent?.action != ACTION_FIRE) return
@@ -21,6 +25,8 @@ class AlarmReceiver : BroadcastReceiver() {
         val minute = intent.getIntExtra(EXTRA_MINUTE, 0)
         val repeat = intent.getBooleanExtra(EXTRA_REPEAT, false)
         val entry = AlarmEntry(id, hour, minute, repeat)
+        val storage = SharedPrefsAlarmStorage(context)
+        val stored = storage.load()
         if (repeat && id > 0) {
             val next = AlarmTime.nextTriggerMillis(
                 hour,
@@ -28,7 +34,12 @@ class AlarmReceiver : BroadcastReceiver() {
                 System.currentTimeMillis() + 60_000L,
                 TimeZone.getDefault()
             )
-            AlarmManagerBackend(context).schedule(entry, next)
+            val updated = entry.copy(triggerAtMillis = next)
+            if (AlarmManagerBackend(context).schedule(updated, next)) {
+                storage.save(stored.map { if (it.id == id) updated else it })
+            }
+        } else {
+            storage.save(stored.filterNot { it.id == id })
         }
         showNotification(context, entry)
     }

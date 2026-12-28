@@ -169,6 +169,15 @@
                 android:layout_marginStart="6dp"
                 android:layout_weight="1"
                 android:text="@string/accessibility" />
+
+            <com.google.android.material.button.MaterialButton
+                android:id="@+id/simButton"
+                style="@style/KairoButton"
+                android:layout_width="0dp"
+                android:layout_height="44dp"
+                android:layout_marginStart="6dp"
+                android:layout_weight="0.6"
+                android:text="@string/sim_button" />
         </LinearLayout>
     </LinearLayout>
 </FrameLayout>

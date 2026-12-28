@@ -23,7 +23,8 @@ class SharedPrefsAlarmStorage(context: Context) : AlarmStorage {
                     id = obj.optInt("id", 0),
                     hour = obj.optInt("hour", 0),
                     minute = obj.optInt("minute", 0),
-                    repeatDaily = obj.optBoolean("repeat", false)
+                    repeatDaily = obj.optBoolean("repeat", false),
+                    triggerAtMillis = obj.optLong("trigger_at", 0L)
                 )
             }
         } catch (e: Exception) {
@@ -39,9 +40,10 @@ class SharedPrefsAlarmStorage(context: Context) : AlarmStorage {
                 put("hour", alarm.hour)
                 put("minute", alarm.minute)
                 put("repeat", alarm.repeatDaily)
+                put("trigger_at", alarm.triggerAtMillis)
             })
         }
-        prefs.edit().putString(KEY, array.toString()).apply()
+        prefs.edit().putString(KEY, array.toString()).commit()
     }
 
     companion object {

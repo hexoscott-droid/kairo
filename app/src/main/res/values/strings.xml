@@ -46,6 +46,8 @@
     <string name="reconnecting">Ligacao recuperada. A retomar o pedido...</string>
     <string name="connection_restored_reply">Ligacao recuperada. Resposta recebida.</string>
     <string name="nothing_to_repeat">Ainda nao ha resposta para repetir.</string>
+    <string name="slow_progress">Ainda estou a consultar. Um momento.</string>
+    <string name="sim_button">SIM</string>
 
     <string name="ai_not_configured_reply">A IA ainda nao esta ligada. Configure a VPS no botao VPS. Os comandos locais continuam a funcionar.</string>
     <string name="ai_offline_queued">Sem ligacao a Internet. A IA da VPS esta temporariamente indisponivel. Os comandos locais continuam a funcionar. Vou retomar o pedido quando a ligacao voltar.</string>

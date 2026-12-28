@@ -223,6 +223,21 @@ class KairoAI(context: Context) {
         synchronized(pendingLock) { pendingChat = null }
     }
 
+    /** Restore the most recent saved turns after a process restart. */
+    fun seedHistory(messages: List<ChatMessage>) {
+        synchronized(historyLock) {
+            history.clear()
+            for (message in messages) {
+                val role = message.role.trim().lowercase()
+                val content = message.content.trim()
+                if ((role == "user" || role == "assistant") && content.isNotEmpty()) {
+                    history.add(ChatMessage(role, content))
+                }
+            }
+            while (history.size > MAX_STORED_HISTORY) history.removeAt(0)
+        }
+    }
+
     fun disconnect() {
         cancel()
         tokenStore.clearToken()

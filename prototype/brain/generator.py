@@ -58,7 +58,8 @@ def generate(classified: Classified, context) -> BrainOutput:
         target = ext.get("target", "")
         if action in (
             "GET_TIME", "GET_DATE", "GET_BATTERY", "READ_SCREEN",
-            "READ_NOTIFICATIONS", "GO_BACK", "GO_HOME",
+            "READ_NOTIFICATIONS", "GO_BACK", "GO_HOME", "GET_SIM_INFO",
+            "GET_VOLUME", "GET_CONNECTIVITY", "LIST_ALARMS", "LIST_TIMERS",
         ):
             return SpeakAndAct(
                 text="",
@@ -82,6 +83,14 @@ def generate(classified: Classified, context) -> BrainOutput:
             ack = f"A preparar mensagem para {target}."
         elif action == "SET_ALARM":
             ack = f"A preparar alarme para as {target}."
+        elif action == "SET_TIMER":
+            ack = "A preparar temporizador."
+        elif action == "OPEN_SETTINGS":
+            ack = f"A abrir definicoes: {target}."
+        elif action == "SET_VOLUME":
+            ack = "A ajustar o volume."
+        elif action.startswith("MEDIA_"):
+            ack = "A controlar a musica."
         else:
             ack = P.ACK_GENERIC
         if conf < THRESHOLD_DIRECT:

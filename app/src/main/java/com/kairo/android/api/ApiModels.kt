@@ -65,3 +65,24 @@ data class DeviceStatus(
     val requestsPerMinute: Int,
     val maxMessageChars: Int
 )
+
+/** One-time code shown by the device that starts a secure pairing. */
+data class PairingRequest(
+    val pairingId: String,
+    val code: String,
+    val targetDeviceId: String,
+    val expiresAt: Long
+)
+
+/** A pairing known to this device. Revocation is allowed from either side. */
+data class PairingInfo(
+    val pairingId: String,
+    val role: String,
+    val peerDeviceId: String,
+    val peerDeviceName: String,
+    val status: String,
+    val createdAt: Long,
+    val approvedAt: Long,
+    val revokedAt: Long,
+    val codeExpiresAt: Long
+)

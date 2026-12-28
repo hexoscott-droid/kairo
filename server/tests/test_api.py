@@ -449,5 +449,154 @@ class DegradedHealthTests(unittest.TestCase):
             self.assertFalse(body["ollama"]["model_available"])
 
 
+class PairingTests(ApiTestBase):
+    def register_named(self, device_id, name="Telefone Teste"):
+        status, body = self.call("POST", "/api/v1/auth/register", {
+            "device_id": device_id,
+            "device_name": name,
+            "registration_key": self.registration_key,
+        })
+        self.assertIn(status, (200, 201), body)
+        return body["token"]
+
+    def request_pairing(self, token, target=None):
+        body = {}
+        if target is not None:
+            body["target_device_id"] = target
+        return self.call("POST", "/api/v1/pairing/request", body, token=token)
+
+    def test_both_devices_consent_and_either_can_revoke(self):
+        token_a = self.register_named("device-a", "Telefone A")
+        token_b = self.register_named("device-b", "Telefone B")
+        token_c = self.register_named("device-c", "Telefone C")
+
+        status, body = self.request_pairing(token_a)
+        self.assertEqual(status, 201, body)
+        code = body["code"]
+        pairing_id = body["pairing_id"]
+        self.assertEqual(len(code), 6)
+        self.assertTrue(code.isdigit())
+        self.assertEqual(body["status"], "pending")
+
+        # The requester cannot approve its own code.
+        status, body = self.call("POST", "/api/v1/pairing/approve", {"code": code}, token=token_a)
+        self.assertEqual(status, 404)
+
+        # Wrong codes are rejected and counted.
+        wrong = "000000" if code != "000000" else "999999"
+        status, body = self.call("POST", "/api/v1/pairing/approve", {"code": wrong}, token=token_b)
+        self.assertEqual(status, 404)
+        self.assertEqual(body["error"]["code"], "INVALID_PAIRING_CODE")
+
+        # Device B approves with the one-time code: the pairing is active.
+        status, body = self.call("POST", "/api/v1/pairing/approve", {"code": code}, token=token_b)
+        self.assertEqual(status, 200, body)
+        pairing = body["pairing"]
+        self.assertEqual(pairing["status"], "active")
+        self.assertEqual(pairing["peer_device_id"], "device-a")
+        self.assertEqual(pairing["peer_device_name"], "Telefone A")
+        self.assertEqual(pairing["role"], "approver")
+        self.assertNotIn("code_hash", json.dumps(body))
+
+        # The code cannot be used twice.
+        status, body = self.call("POST", "/api/v1/pairing/approve", {"code": code}, token=token_c)
+        self.assertEqual(status, 404)
+
+        # Both sides see the active pairing; C sees nothing.
+        status, body = self.call("GET", "/api/v1/pairing", token=token_a)
+        self.assertEqual(status, 200)
+        self.assertEqual(len(body["pairings"]), 1)
+        self.assertEqual(body["pairings"][0]["peer_device_name"], "Telefone B")
+        self.assertEqual(body["pairings"][0]["status"], "active")
+
+        status, body = self.call("GET", "/api/v1/pairing", token=token_c)
+        self.assertEqual(body["pairings"], [])
+
+        # A third device cannot revoke someone else's pairing.
+        status, body = self.call(
+            "POST", "/api/v1/pairing/revoke", {"pairing_id": pairing_id}, token=token_c
+        )
+        self.assertEqual(status, 404)
+
+        # Device B revokes it.
+        status, body = self.call(
+            "POST", "/api/v1/pairing/revoke", {"pairing_id": pairing_id}, token=token_b
+        )
+        self.assertEqual(status, 200)
+        self.assertTrue(body["revoked"])
+        status, body = self.call("GET", "/api/v1/pairing", token=token_a)
+        self.assertEqual(body["pairings"][0]["status"], "revoked")
+
+    def test_targeted_request_only_allowed_for_target_device(self):
+        token_a = self.register_named("device-a")
+        token_b = self.register_named("device-b")
+        token_c = self.register_named("device-c")
+        status, body = self.request_pairing(token_a, target="device-b")
+        self.assertEqual(status, 201, body)
+        code = body["code"]
+
+        status, body = self.call("POST", "/api/v1/pairing/approve", {"code": code}, token=token_c)
+        self.assertEqual(status, 404)
+        status, body = self.call("POST", "/api/v1/pairing/approve", {"code": code}, token=token_b)
+        self.assertEqual(status, 200, body)
+
+        status, body = self.request_pairing(token_a, target="device-a")
+        self.assertEqual(status, 422)
+        status, body = self.request_pairing(token_a, target="device-inexistente")
+        self.assertEqual(status, 404)
+
+    def test_pairing_requires_authentication_and_code_is_hashed(self):
+        status, body = self.call("POST", "/api/v1/pairing/request", {})
+        self.assertEqual(status, 401)
+        status, body = self.call("GET", "/api/v1/pairing")
+        self.assertEqual(status, 401)
+        status, body = self.call("POST", "/api/v1/pairing/approve", {"code": "123456"})
+        self.assertEqual(status, 401)
+
+        token = self.register_named("device-a")
+        status, body = self.request_pairing(token)
+        code = body["code"]
+        with open(self.store.path, encoding="utf-8") as handle:
+            raw = handle.read()
+        self.assertNotIn(code, raw)
+        self.assertNotIn('"pairing:%s"' % code, raw)
+
+    def test_expired_code_is_rejected(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store = DeviceStore(os.path.join(tmp, "devices.json"))
+            store.register("device-a", "A", 30, now=1000)
+            store.register("device-b", "B", 30, now=1000)
+            pairing, code = store.create_pairing_request("device-a", "A", "", 600, now=1000)
+            self.assertIsNotNone(pairing)
+            approved = store.approve_pairing(code, "device-b", "B", now=1300)
+            self.assertIsNotNone(approved)
+            self.assertEqual(approved["status"], "active")
+
+            expired_pairing, expired_code = store.create_pairing_request(
+                "device-a", "A", "", 600, now=1000
+            )
+            self.assertIsNotNone(expired_pairing)
+            self.assertIsNone(
+                store.approve_pairing(expired_code, "device-b", "B", now=1601)
+            )
+
+    def test_too_many_wrong_codes_are_rate_limited(self):
+        token_a = self.register_named("device-a")
+        token_b = self.register_named("device-b")
+        status, body = self.request_pairing(token_a)
+        code = body["code"]
+        wrong = "000000" if code != "000000" else "999999"
+        for _ in range(5):
+            status, _ = self.call(
+                "POST", "/api/v1/pairing/approve", {"code": wrong}, token=token_b
+            )
+            self.assertEqual(status, 404)
+        status, body = self.call(
+            "POST", "/api/v1/pairing/approve", {"code": code}, token=token_b
+        )
+        self.assertEqual(status, 429)
+        self.assertEqual(body["error"]["code"], "PAIRING_RATE_LIMITED")
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

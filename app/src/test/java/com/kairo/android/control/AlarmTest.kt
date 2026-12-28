@@ -107,7 +107,7 @@ class AlarmTest {
         val result = ops.create(9, 30)
         assertTrue(result.isSuccess)
         val text = result.getOrThrow()
-        assertTrue(text.contains("Alarme criado para as 09:30"))
+        assertTrue(text.contains("Alarme agendado para as 09:30"))
         assertTrue(text.contains("Faltam aproximadamente 3 minutos"))
         assertEquals(1, storage.alarms.size)
         assertEquals(1, backend.scheduled.size)
@@ -252,6 +252,33 @@ class AlarmTest {
         assertTrue(ActionPolicy.requiresConfirmation("REPEAT_ALARM"))
         assertFalse(ActionPolicy.requiresConfirmation("ALARM_REMAINING"))
         assertFalse(ActionPolicy.requiresConfirmation("LIST_ALARMS"))
+    }
+
+    @Test
+    fun firedOneShotAlarmIsNotReportedAsTomorrowsAlarm() {
+        val storage = FakeStorage()
+        val backend = FakeBackend()
+        var now = at(9, 27)
+        val ops = AlarmOperations(storage, backend, { now }, { zone })
+        ops.create(9, 30)
+        now = at(9, 31)
+        val list = ops.list().getOrThrow()
+        assertTrue(list.contains("Nao ha alarmes ativos"))
+        assertTrue(ops.remaining("09:30").isFailure)
+        assertTrue(ops.remaining("proximo").isFailure)
+    }
+
+    @Test
+    fun repeatingAlarmRollsForwardUsingTheSystemClock() {
+        val storage = FakeStorage()
+        val backend = FakeBackend()
+        var now = at(9, 27)
+        val ops = AlarmOperations(storage, backend, { now }, { zone })
+        ops.create(9, 30, repeatDaily = true)
+        now = at(9, 31)
+        val text = ops.remaining("09:30").getOrThrow()
+        assertTrue(text.contains("Para as 09:30"))
+        assertTrue(text.contains("1439 minutos"))
     }
 
     @Test

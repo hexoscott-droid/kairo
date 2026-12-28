@@ -30,7 +30,19 @@ object ActionPolicy {
         "GET_ALARM_STATUS",
         "ALARM_REMAINING",
         "CANCEL_ALARM",
-        "REPEAT_ALARM"
+        "REPEAT_ALARM",
+        "SET_TIMER",
+        "LIST_TIMERS",
+        "CANCEL_TIMER",
+        "GET_SIM_INFO",
+        "OPEN_SETTINGS",
+        "SET_VOLUME",
+        "GET_VOLUME",
+        "MEDIA_PLAY",
+        "MEDIA_PAUSE",
+        "MEDIA_NEXT",
+        "MEDIA_PREVIOUS",
+        "GET_CONNECTIVITY"
     )
 
     val CONFIRMATION_REQUIRED: Set<String> = setOf(
@@ -38,7 +50,9 @@ object ActionPolicy {
         "PREPARE_MESSAGE",
         "SET_ALARM",
         "CANCEL_ALARM",
-        "REPEAT_ALARM"
+        "REPEAT_ALARM",
+        "SET_TIMER",
+        "CANCEL_TIMER"
     )
 
     private val YES_PHRASES = setOf(
@@ -137,6 +151,39 @@ object ActionPolicy {
         "desliga o kairo",
         "desliga te",
         "adeus kairo"
+    )
+
+    fun isRepeatCommand(text: String): Boolean = normalize(text) in setOf(
+        "repete",
+        "repetir",
+        "repete isso",
+        "repete a resposta",
+        "repete a ultima resposta",
+        "podes repetir",
+        "pode repetir",
+        "outra vez",
+        "diz outra vez",
+        "diz de novo"
+    )
+
+    fun isStopSpeakingCommand(text: String): Boolean = normalize(text) in setOf(
+        "para de falar",
+        "para de falar kairo",
+        "calma",
+        "silencio",
+        "silencia te",
+        "basta",
+        "chega"
+    )
+
+    fun isContinueCommand(text: String): Boolean = normalize(text) in setOf(
+        "continua",
+        "continuar",
+        "continua a falar",
+        "continua a responder",
+        "podes continuar",
+        "pode continuar",
+        "continue"
     )
 
     /**
