@@ -56,3 +56,9 @@ grep -nE 'app\.(get|post|use|listen)|Authorization|Bearer|req\.headers|trust pro
 - `app/src/main/python/kairo_brain/vps_chat.py`: cliente Python (urllib). Recebe URL e token como argumentos; não os guarda nem os imprime. Erros traduzidos para português. Exige HTTPS fora de 127.0.0.1/localhost.
 - `tests/python/test_vps_chat.py`: 16 testes contra um servidor local que imita o contrato (sucesso, contexto, limites de tamanho, 401, 429, 502, HTML inválido, resposta vazia, timeout, falha de rede, token nunca em erros). Total Python: 59 testes OK.
 - **Ainda não ligado** ao pipeline nem ao Android. Falta decidir que pedidos vão para a VPS, o armazenamento seguro do token no telemóvel e a integração no `MainActivity`. Não há teste no telemóvel ainda.
+
+## Verificação real (2026-12-28, a partir do PC do utilizador)
+
+- `POST https://3080-agrlrgekn5w5egxrbtjgpldyo4.instabox.tech/api/chat` com Bearer → **HTTP/2 200**, resposta do `gemma3:4b` em português. `ratelimit` ativo (20 / 300 s).
+- `https://kairoassistente.duckdns.org` → **não resolve** (DNS). Por resolver antes de usar como endereço fixo da app.
+- Nota de qualidade: a resposta usa "você"; o prompt de sistema pede pt-MZ. Ajustar o prompt é decisão para a fase de testes de conversa.
