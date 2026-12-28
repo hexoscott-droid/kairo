@@ -6,6 +6,7 @@ import android.provider.Settings
 import com.kairo.android.api.ApiMode
 import com.kairo.android.api.ApiResult
 import com.kairo.android.api.ApiSettings
+import com.kairo.android.api.ChatHistoryBuilder
 import com.kairo.android.api.ChatMessage
 import com.kairo.android.api.ChatReply
 import com.kairo.android.api.DeviceStatus
@@ -246,47 +247,64 @@ class KairoAI(context: Context) {
         }
 
         activeClient = api
-        val snapshot = synchronized(historyLock) { history.toList().takeLast(MAX_HISTORY) }
-        val result: ApiResult<ChatReply> = try {
-            val reply = if (settings.mode() == ApiMode.SIMPLE) {
-                val messages = ArrayList<ChatMessage>()
-                messages.addAll(snapshot)
-                // The Node API contract uses only user/assistant roles. Screen
-                // context is added to the user message, never as a new role.
-                val userText = if (screenContext.isNullOrBlank()) {
-                    message
-                } else {
-                    SCREEN_CONTEXT_PROMPT + "\n" +
-                        screenContext.trim().take(MAX_SCREEN_CONTEXT) +
-                        "\n\n" + message
+        var result: ApiResult<ChatReply>? = null
+        try {
+            var retriedWithoutHistory = false
+            while (result == null) {
+                val snapshot = synchronized(historyLock) { history.toList() }
+                val attempt: ApiResult<ChatReply> = try {
+                    val reply = if (settings.mode() == ApiMode.SIMPLE) {
+                        // The Node API accepts 1..12 messages with user/assistant
+                        // roles and the last message from the user. The builder
+                        // keeps the current message, keeps recent turns and
+                        // folds older turns into a short summary.
+                        val userText = buildSimpleUserText(message, screenContext)
+                        val messages = ChatHistoryBuilder.build(snapshot, userText)
+                        api.simpleChat(messages, requestId)
+                    } else {
+                        api.chat(
+                            message = message,
+                            conversationId = conversationId,
+                            history = snapshot.takeLast(MAX_V1_HISTORY).map {
+                                it.role to it.content
+                            },
+                            requestId = requestId
+                        )
+                    }
+                    ApiResult.Success(reply)
+                } catch (e: KairoApiException) {
+                    if (e.httpStatus == 401) tokenStore.clearToken()
+                    ApiResult.Failure(e.code, e.message ?: "Erro da VPS.", e.httpStatus)
                 }
-                messages.add(ChatMessage("user", userText))
-                api.simpleChat(messages, requestId)
-            } else {
-                api.chat(
-                    message = message,
-                    conversationId = conversationId,
-                    history = snapshot.map { it.role to it.content },
-                    requestId = requestId
-                )
+                // A validation error (for example 1..12 messages) is retried
+                // at most once, with a clean history and only the current
+                // message. An invalid request is never repeated forever.
+                if (attempt is ApiResult.Failure &&
+                    attempt.code == "VALIDATION_ERROR" &&
+                    !retriedWithoutHistory &&
+                    snapshot.isNotEmpty()
+                ) {
+                    synchronized(historyLock) { history.clear() }
+                    retriedWithoutHistory = true
+                    continue
+                }
+                result = attempt
             }
-            ApiResult.Success(reply)
-        } catch (e: KairoApiException) {
-            if (e.httpStatus == 401) tokenStore.clearToken()
-            ApiResult.Failure(e.code, e.message ?: "Erro da VPS.", e.httpStatus)
         } catch (e: Exception) {
-            ApiResult.Failure("ERROR", e.message ?: "Erro inesperado.")
+            result = ApiResult.Failure("ERROR", e.message ?: "Erro inesperado.")
         } finally {
             if (activeClient === api) activeClient = null
             inFlight.set(false)
         }
+        val finalResult = result ?: ApiResult.Failure("ERROR", "Erro inesperado.")
 
-        if (result is ApiResult.Success) {
-            appendHistory(message, result.value.reply)
+        if (finalResult is ApiResult.Success) {
+            appendHistory(message, finalResult.value.reply)
             clearPendingIfMatches(requestId)
-        } else if (result is ApiResult.Failure) {
+        } else if (finalResult is ApiResult.Failure) {
+            val failure = finalResult
             when {
-                result.code == "NETWORK_ERROR" -> {
+                failure.code == "NETWORK_ERROR" -> {
                     if (allowQueue) {
                         synchronized(pendingLock) {
                             pendingChat = PendingChat(message, screenContext, requestId)
@@ -294,21 +312,34 @@ class KairoAI(context: Context) {
                     }
                     // On a failed retry keep the pending request for later.
                 }
-                result.code == "CANCELLED" -> clearPendingIfMatches(requestId)
-                result.httpStatus != null && result.httpStatus in 400..499 ->
+                failure.code == "CANCELLED" -> clearPendingIfMatches(requestId)
+                failure.httpStatus != null && failure.httpStatus in 400..499 ->
                     clearPendingIfMatches(requestId)
-                result.code == "AI_UNAVAILABLE" -> clearPendingIfMatches(requestId)
+                failure.code == "AI_UNAVAILABLE" -> clearPendingIfMatches(requestId)
                 else -> clearPendingIfMatches(requestId)
             }
         }
-        return result
+        return finalResult
+    }
+
+    private fun buildSimpleUserText(message: String, screenContext: String?): String {
+        val parts = ArrayList<String>()
+        parts.add(SYSTEM_RULES)
+        if (!screenContext.isNullOrBlank()) {
+            parts.add(
+                SCREEN_CONTEXT_PROMPT + "\n" +
+                    screenContext.trim().take(MAX_SCREEN_CONTEXT)
+            )
+        }
+        parts.add(message)
+        return parts.joinToString("\n\n")
     }
 
     private fun appendHistory(user: String, assistant: String) {
         synchronized(historyLock) {
             history.add(ChatMessage("user", user))
             history.add(ChatMessage("assistant", assistant))
-            while (history.size > MAX_HISTORY) {
+            while (history.size > MAX_STORED_HISTORY) {
                 history.removeAt(0)
             }
         }
@@ -370,10 +401,21 @@ class KairoAI(context: Context) {
         Build.MODEL.takeIf { it.isNotBlank() } ?: "Android"
 
     companion object {
-        private const val MAX_HISTORY = 16
+        // Stored locally; the API builder sends at most 12 messages and keeps
+        // older turns as a short summary.
+        private const val MAX_STORED_HISTORY = 24
+        private const val MAX_V1_HISTORY = 10
         private const val MAX_SCREEN_CONTEXT = 1200
         private const val SCREEN_CONTEXT_PROMPT =
             "Contexto real do ecra do telemovel, obtido da arvore de acessibilidade. " +
                 "Usa apenas estes elementos. Nao inventes botoes, posicoes ou textos."
+        private const val SYSTEM_RULES =
+            "Regras obrigatorias do KAIRO para este pedido:\n" +
+                "- Nunca inventes menus, configuracoes, botoes ou funcionalidades. Se nao tens a certeza, diz que nao sabes e explica a limitacao.\n" +
+                "- Distingue as funcionalidades do WhatsApp das funcionalidades do Android. O WhatsApp nao tem um menu de comandos de voz do KAIRO.\n" +
+                "- Usa apenas elementos reais do ecra fornecidos pelo contexto de acessibilidade. Nao inventes posicoes, textos nem passos.\n" +
+                "- Responde em portugues de Mocambique, curto e claro, para uma pessoa cega ou com baixa visao. Quando explica, da passos numerados e curtos.\n" +
+                "- Nao inventes noticias nem informacao em tempo real. Se nao tiveres uma fonte actualizada, diz claramente que nao consegues consultar. Se a pergunta estiver incompleta, pede para especificar o assunto.\n" +
+                "- Os alarmes, chamadas, mensagens e apps sao executados pelo telefone. Nunca afirmes que criaste, cancelaste ou abriste algo sem confirmacao do Android."
     }
 }

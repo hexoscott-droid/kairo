@@ -5,7 +5,9 @@ import android.accessibilityservice.AccessibilityService
 import com.kairo.android.accessibility.KairoAccessibilityService
 import com.kairo.android.accessibility.KairoNotificationService
 import com.kairo.android.accessibility.ScreenContextProvider
-import com.kairo.android.control.actions.AlarmLauncher
+import com.kairo.android.control.actions.AlarmManagerBackend
+import com.kairo.android.control.actions.AlarmOperations
+import com.kairo.android.control.actions.AlarmTime
 import com.kairo.android.control.actions.AppLauncher
 import com.kairo.android.control.actions.AppRegistry
 import com.kairo.android.control.actions.BatteryAction
@@ -13,6 +15,7 @@ import com.kairo.android.control.actions.ContactResolver
 import com.kairo.android.control.actions.DateAction
 import com.kairo.android.control.actions.DialerLauncher
 import com.kairo.android.control.actions.MessagingLauncher
+import com.kairo.android.control.actions.SharedPrefsAlarmStorage
 import com.kairo.android.control.actions.TimeAction
 import com.kairo.android.control.permissions.PermissionGuard
 
@@ -21,7 +24,10 @@ class ActionDispatcher(context: Context) {
     private val appLauncher = AppLauncher(context, registry)
     private val dialer = DialerLauncher(context)
     private val messaging = MessagingLauncher(context)
-    private val alarm = AlarmLauncher(context)
+    private val alarms = AlarmOperations(
+        storage = SharedPrefsAlarmStorage(context),
+        backend = AlarmManagerBackend(context)
+    )
     private val contacts = ContactResolver(context)
     private val timeAction = TimeAction()
     private val dateAction = DateAction()
@@ -32,7 +38,12 @@ class ActionDispatcher(context: Context) {
 
     fun resolveRecipient(target: String): Result<String> = contacts.resolveNumber(target)
 
-    fun execute(action: String, target: String = "", message: String = ""): Result<String> {
+    fun execute(
+        action: String,
+        target: String = "",
+        message: String = "",
+        repeat: Boolean = false
+    ): Result<String> {
         if (!ActionPolicy.isAllowed(action)) {
             return Result.failure(Exception("acao nao permitida: $action"))
         }
@@ -57,7 +68,15 @@ class ActionDispatcher(context: Context) {
                 "Voltei ao inicio."
             )
             "PREPARE_MESSAGE" -> messaging.prepare(target, message)
-            "SET_ALARM" -> alarm.prepare(target)
+            "SET_ALARM" -> {
+                val parsed = AlarmTime.parse(target)
+                    ?: return Result.failure(Exception("hora invalida: $target"))
+                alarms.create(parsed.first, parsed.second, repeat)
+            }
+            "LIST_ALARMS" -> alarms.list()
+            "ALARM_REMAINING" -> alarms.remaining(target)
+            "CANCEL_ALARM" -> alarms.cancel(target.ifBlank { "proximo" })
+            "REPEAT_ALARM" -> alarms.repeat(target.ifBlank { "proximo" })
             else -> Result.failure(Exception("acao desconhecida: $action"))
         }
     }

@@ -19,12 +19,19 @@ object ActionPolicy {
         "GO_BACK",
         "GO_HOME",
         "PREPARE_MESSAGE",
-        "SET_ALARM"
+        "SET_ALARM",
+        "LIST_ALARMS",
+        "ALARM_REMAINING",
+        "CANCEL_ALARM",
+        "REPEAT_ALARM"
     )
 
     val CONFIRMATION_REQUIRED: Set<String> = setOf(
         "CALL",
-        "PREPARE_MESSAGE"
+        "PREPARE_MESSAGE",
+        "SET_ALARM",
+        "CANCEL_ALARM",
+        "REPEAT_ALARM"
     )
 
     fun isAllowed(action: String): Boolean = action in ALLOWED

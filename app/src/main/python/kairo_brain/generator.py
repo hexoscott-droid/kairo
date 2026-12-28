@@ -5,7 +5,7 @@ from .contract import (
 from .classifier import (
     Classified, COMANDO_ANDROID, PERGUNTA_INFO, CONVERSA,
     PESQUISA, MEMORIA_ESCRITA, MEMORIA_LEITURA, MEMORIA_ESQUECE,
-    FORA_DE_ESCOPO, CONFIRMACAO_SIM, CONFIRMACAO_NAO,
+    FORA_DE_ESCOPO, CONFIRMACAO_SIM, CONFIRMACAO_NAO, NOTICIAS, AMBIGUA,
     THRESHOLD_EXECUTE, THRESHOLD_REFUSE, THRESHOLD_DIRECT,
 )
 from . import personality as P
@@ -15,6 +15,17 @@ from . import memory as MEM
 def generate(classified: Classified, context) -> BrainOutput:
     intent = classified.intent
     conf = classified.confidence
+    extracted = classified.extracted or {}
+    if intent == AMBIGUA and extracted.get("clarify"):
+        return AskClarification(extracted["clarify"])
+    if intent == NOTICIAS:
+        topic = extracted.get("topic", "").strip()
+        if not topic:
+            return AskClarification("Sobre qual assunto quer noticias?")
+        return Speak(
+            "Nao consigo consultar noticias em tempo real, Senhor. "
+            "Nao tenho uma fonte de informacao actualizada disponivel."
+        )
     if conf < THRESHOLD_REFUSE:
         return Refuse(P.REFUSE_UNKNOWN)
     if conf < THRESHOLD_EXECUTE:
@@ -59,6 +70,8 @@ def generate(classified: Classified, context) -> BrainOutput:
         params = {"target": target}
         if action == "PREPARE_MESSAGE":
             params["message"] = ext.get("message", "")
+        if action == "SET_ALARM":
+            params["repeat"] = bool(ext.get("repeat", False))
         if action == "OPEN_APP":
             ack = P.ACK_OPEN_APP.format(app=target)
         elif action == "CLOSE_APP":

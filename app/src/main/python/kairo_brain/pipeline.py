@@ -31,6 +31,10 @@ class Pipeline:
             target = (i.params or {}).get("target", "")
             if target and i.action in ("OPEN_APP", "CLOSE_APP", "CALL", "PREPARE_MESSAGE"):
                 self.context.last_target = target
+            if target and i.action in ("SET_ALARM", "ALARM_REMAINING"):
+                self.context.last_alarm = target
+            if i.action:
+                self.context.last_action = i.action
         self.context.add("user", text)
         if hasattr(output, "text") and output.text:
             self.context.add("kairo", output.text)
@@ -61,11 +65,13 @@ def handle_for_android(text: str, files_dir=None) -> dict:
     action = ""
     target = ""
     message = ""
+    repeat = False
     if hasattr(out, "intention"):
         i = out.intention
         action = i.action or ""
         target = (i.params.get("target", "") or "") if i.params else ""
         message = (i.params.get("message", "") or "") if i.params else ""
+        repeat = bool((i.params.get("repeat", False) or False) if i.params else False)
     return {
         "kind": kind,
         "text": text_val,
@@ -73,4 +79,5 @@ def handle_for_android(text: str, files_dir=None) -> dict:
         "target": target,
         "message": message,
         "intent": _PIPELINE.last_intent,
+        "repeat": repeat,
     }

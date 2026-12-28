@@ -39,14 +39,16 @@ data class BrainResult(
     val action: String,
     val target: String,
     val message: String,
-    val intent: String
+    val intent: String,
+    val repeat: Boolean = false
 )
 
 private data class PendingAction(
     val action: String,
     val target: String,
     val message: String,
-    val fromVoice: Boolean
+    val fromVoice: Boolean,
+    val repeat: Boolean = false
 )
 
 class MainActivity : AppCompatActivity() {
@@ -141,6 +143,16 @@ class MainActivity : AppCompatActivity() {
         vpsButton.setOnClickListener { showVpsDialog() }
         a11yButton.setOnClickListener { showAccessibilityDialog() }
 
+        if (android.os.Build.VERSION.SDK_INT >= 33 &&
+            ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) !=
+                PackageManager.PERMISSION_GRANTED
+        ) {
+            ActivityCompat.requestPermissions(
+                this,
+                arrayOf(Manifest.permission.POST_NOTIFICATIONS),
+                REQ_POST_NOTIFICATIONS
+            )
+        }
         apiStatus.text = initialApiStatus()
         updateAccessibilityStatus()
         renderHistory()
@@ -215,7 +227,12 @@ class MainActivity : AppCompatActivity() {
         pendingConfirmation?.let { pending ->
             if (ActionPolicy.isYes(clean)) {
                 pendingConfirmation = null
-                executeAndRespond(pending.action, pending.target, pending.message)
+                executeAndRespond(
+                    pending.action,
+                    pending.target,
+                    pending.message,
+                    pending.repeat
+                )
                 return
             }
             if (ActionPolicy.isNo(clean)) {
@@ -262,7 +279,16 @@ class MainActivity : AppCompatActivity() {
                     fromVoice = voice.isSessionActive
                 )
             }
-            else -> executeAndRespond(action, result.target, result.message)
+            "SET_ALARM", "CANCEL_ALARM", "REPEAT_ALARM" -> {
+                prepareConfirmation(
+                    action = action,
+                    target = result.target,
+                    message = result.message,
+                    fromVoice = voice.isSessionActive,
+                    repeat = result.repeat
+                )
+            }
+            else -> executeAndRespond(action, result.target, result.message, result.repeat)
         }
     }
 
@@ -274,15 +300,34 @@ class MainActivity : AppCompatActivity() {
         action: String,
         target: String,
         message: String,
-        fromVoice: Boolean
+        fromVoice: Boolean,
+        repeat: Boolean = false
     ) {
+        if (action != "CALL" && action != "PREPARE_MESSAGE") {
+            val question = when (action) {
+                "SET_ALARM" -> {
+                    val suffix = if (repeat) "todos os dias as $target" else "as $target"
+                    "Quer que eu crie o alarme $suffix?"
+                }
+                "CANCEL_ALARM" -> if (target == "todos") {
+                    "Quer que eu cancele todos os alarmes criados pelo KAIRO?"
+                } else {
+                    "Quer que eu cancele o alarme das $target?"
+                }
+                "REPEAT_ALARM" -> "Quer que eu repita o alarme das $target todos os dias?"
+                else -> "Confirma esta acao?"
+            }
+            pendingConfirmation = PendingAction(action, target, message, fromVoice, repeat)
+            respond(question)
+            return
+        }
         val resolved = dispatcher.resolveRecipient(target)
         if (resolved.isFailure) {
             val error = resolved.exceptionOrNull()?.message ?: "destinatario invalido"
             if (error.contains("permissao", ignoreCase = true) &&
                 !dispatcher.hasContactsPermission()
             ) {
-                pendingContactAction = PendingAction(action, target, message, fromVoice)
+                pendingContactAction = PendingAction(action, target, message, fromVoice, repeat)
                 setStatus(getString(R.string.contacts_permission_needed))
                 ActivityCompat.requestPermissions(
                     this,
@@ -301,16 +346,21 @@ class MainActivity : AppCompatActivity() {
             val shown = if (message.length > 160) message.take(160) + "..." else message
             "Vou preparar uma mensagem para $number: $shown. Confirma?"
         }
-        pendingConfirmation = PendingAction(action, number, message, fromVoice)
+        pendingConfirmation = PendingAction(action, number, message, fromVoice, repeat)
         respond(question)
     }
 
-    private fun executeAndRespond(action: String, target: String, message: String) {
+    private fun executeAndRespond(
+        action: String,
+        target: String,
+        message: String,
+        repeat: Boolean = false
+    ) {
         if (!ActionPolicy.isAllowed(action)) {
             respond("Nao posso executar essa acao.")
             return
         }
-        val execution = dispatcher.execute(action, target, message)
+        val execution = dispatcher.execute(action, target, message, repeat)
         val reply = if (execution.isSuccess) {
             execution.getOrNull() ?: "Feito."
         } else {
@@ -395,6 +445,12 @@ class MainActivity : AppCompatActivity() {
                     }
                     "BUSY" -> {
                         setStatus(getString(R.string.busy_wait))
+                    }
+                    "VALIDATION_ERROR", "INVALID_REQUEST" -> {
+                        respond(
+                            "A VPS rejeitou o pedido: " +
+                                result.message.ifBlank { "formato invalido" }
+                        )
                     }
                     "AI_UNAVAILABLE" -> {
                         respond(getString(R.string.ai_unavailable_reply))
@@ -575,7 +631,8 @@ class MainActivity : AppCompatActivity() {
                         pending.action,
                         pending.target,
                         pending.message,
-                        pending.fromVoice
+                        pending.fromVoice,
+                        pending.repeat
                     )
                 } else if (!granted) {
                     respond("Permissao de contactos negada. Indique o numero directamente.")
@@ -599,7 +656,8 @@ class MainActivity : AppCompatActivity() {
                 action = field("action"),
                 target = field("target"),
                 message = field("message"),
-                intent = field("intent")
+                intent = field("intent"),
+                repeat = field("repeat").lowercase() == "true"
             )
         } catch (e: Exception) {
             BrainResult("ERROR", "Falha: ${e.message}", "", "", "", "")
@@ -714,6 +772,7 @@ class MainActivity : AppCompatActivity() {
     companion object {
         private const val REQ_RECORD_AUDIO = 1001
         private const val REQ_READ_CONTACTS = 1002
+        private const val REQ_POST_NOTIFICATIONS = 1003
         private const val MAX_HISTORY_LINES = 80
     }
 }

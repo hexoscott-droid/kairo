@@ -177,10 +177,24 @@ class KairoApiClient(
         )
     }
 
-    /** Chat with the VPS API: POST /api/chat with messages and Bearer token. */
+    /**
+     * Chat with the VPS API: POST /api/chat with messages and Bearer token.
+     *
+     * The Node API accepts 1..12 messages, roles user/assistant only, and the
+     * last message must come from the user. The list is checked locally before
+     * any network call, so an invalid request is never sent.
+     */
     fun simpleChat(messages: List<ChatMessage>, requestId: String? = null): ChatReply {
+        val safeMessages = try {
+            ChatHistoryBuilder.sanitize(messages)
+        } catch (e: IllegalArgumentException) {
+            throw KairoApiException(
+                "INVALID_REQUEST",
+                e.message ?: "Pedido de chat invalido."
+            )
+        }
         val array = JSONArray()
-        for (message in messages) {
+        for (message in safeMessages) {
             array.put(JSONObject().apply {
                 put("role", message.role)
                 put("content", message.content)
@@ -471,6 +485,7 @@ class KairoApiClient(
             val errorText = (errorValue as? String)?.trim().orEmpty()
             val code = errorObject?.optString("code", "")?.takeIf { it.isNotBlank() }
                 ?: when (status) {
+                    400, 422 -> "VALIDATION_ERROR"
                     401 -> "UNAUTHORIZED"
                     404 -> "ROUTE_NOT_FOUND"
                     else -> "HTTP_$status"

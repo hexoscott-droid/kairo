@@ -57,6 +57,15 @@ class KairoApiClientHttpTest {
     @Volatile
     private var unauthorizedResponse: String = """{"error":"Token invalido"}"""
 
+    @Volatile
+    private var forcedChatStatus: Int? = null
+
+    @Volatile
+    private var forcedChatResponse: String = """{"error":"Envia entre 1 e 12 mensagens."}"""
+
+    @Volatile
+    private var chatRequestCount: Int = 0
+
     @Before
     fun setUp() {
         healthResponse = """{"status":"ok","model":"gemma3:4b"}"""
@@ -64,6 +73,9 @@ class KairoApiClientHttpTest {
         notFoundResponse = """{"error":"nao encontrado"}"""
         notFoundContentType = "application/json; charset=utf-8"
         unauthorizedResponse = """{"error":"Token invalido"}"""
+        forcedChatStatus = null
+        forcedChatResponse = """{"error":"Envia entre 1 e 12 mensagens."}"""
+        chatRequestCount = 0
         serverSocket = TEST_SSL.serverSocketFactory.createServerSocket(
             0, 50, InetAddress.getByName("127.0.0.1")
         ) as SSLServerSocket
@@ -156,15 +168,23 @@ class KairoApiClientHttpTest {
         lastRequestId = headers["x-request-id"]
         lastContentType = headers["content-type"]
         lastBody = body
+        chatRequestCount++
         if (lastAuth != "Bearer token-de-teste") {
             return Pair(401, unauthorizedResponse)
         }
-        val messages = JSONObject(body).optJSONArray("messages")
-        val lastMessage = if (messages != null && messages.length() > 0) {
-            messages.getJSONObject(messages.length() - 1).optString("content")
-        } else {
-            ""
+        forcedChatStatus?.let { status ->
+            return Pair(status, forcedChatResponse)
         }
+        val messages = JSONObject(body).optJSONArray("messages")
+        // Same validation as the Node API on the VPS.
+        if (messages == null || messages.length() !in 1..12) {
+            return Pair(400, """{"error":"Envia entre 1 e 12 mensagens."}""")
+        }
+        val lastRole = messages.getJSONObject(messages.length() - 1).optString("role")
+        if (lastRole != "user") {
+            return Pair(400, """{"error":"A ultima mensagem deve ser do utilizador."}""")
+        }
+        val lastMessage = messages.getJSONObject(messages.length() - 1).optString("content")
         return Pair(
             200,
             JSONObject().apply {
@@ -418,6 +438,117 @@ class KairoApiClientHttpTest {
             val role = sent.getJSONObject(i).getString("role")
             assertTrue(role == "user" || role == "assistant")
         }
+    }
+
+    @Test
+    fun emptyMessageListIsRejectedWithoutNetworkCall() {
+        val client = KairoApiClient(
+            baseUrl = baseUrl,
+            mode = ApiMode.SIMPLE,
+            tokenProvider = { "token-de-teste" }
+        )
+        val error = try {
+            client.simpleChat(emptyList())
+            null
+        } catch (e: KairoApiException) {
+            e
+        }
+        assertNotNull(error)
+        assertEquals("INVALID_REQUEST", error!!.code)
+        assertEquals(0, chatRequestCount)
+    }
+
+    @Test
+    fun oneMessageIsAccepted() {
+        val client = KairoApiClient(
+            baseUrl = baseUrl,
+            mode = ApiMode.SIMPLE,
+            tokenProvider = { "token-de-teste" }
+        )
+        val reply = client.simpleChat(listOf(ChatMessage("user", "Ola")))
+        assertEquals("Resposta a: Ola", reply.reply)
+        val sent = JSONObject(lastBody ?: "{}").getJSONArray("messages")
+        assertEquals(1, sent.length())
+    }
+
+    @Test
+    fun exactlyTwelveMessagesAreAccepted() {
+        val messages = ArrayList<ChatMessage>()
+        for (i in 0 until 11) {
+            messages.add(ChatMessage(if (i % 2 == 0) "user" else "assistant", "m$i"))
+        }
+        messages.add(ChatMessage("user", "actual"))
+        val client = KairoApiClient(
+            baseUrl = baseUrl,
+            mode = ApiMode.SIMPLE,
+            tokenProvider = { "token-de-teste" }
+        )
+        val reply = client.simpleChat(messages)
+        assertEquals("Resposta a: actual", reply.reply)
+        val sent = JSONObject(lastBody ?: "{}").getJSONArray("messages")
+        assertEquals(12, sent.length())
+        assertEquals("user", sent.getJSONObject(11).getString("role"))
+    }
+
+    @Test
+    fun moreThanTwelveMessagesAreCutToTwelveBeforeSending() {
+        val messages = ArrayList<ChatMessage>()
+        for (i in 0 until 14) {
+            messages.add(ChatMessage(if (i % 2 == 0) "user" else "assistant", "old$i"))
+        }
+        messages.add(ChatMessage("user", "actual"))
+        val client = KairoApiClient(
+            baseUrl = baseUrl,
+            mode = ApiMode.SIMPLE,
+            tokenProvider = { "token-de-teste" }
+        )
+        val reply = client.simpleChat(messages)
+        assertEquals("Resposta a: actual", reply.reply)
+        val sent = JSONObject(lastBody ?: "{}").getJSONArray("messages")
+        assertEquals(12, sent.length())
+        assertEquals("user", sent.getJSONObject(11).getString("role"))
+        assertEquals("actual", sent.getJSONObject(11).getString("content"))
+    }
+
+    @Test
+    fun trailingAssistantMessageIsDroppedSoLastIsUser() {
+        val client = KairoApiClient(
+            baseUrl = baseUrl,
+            mode = ApiMode.SIMPLE,
+            tokenProvider = { "token-de-teste" }
+        )
+        val reply = client.simpleChat(
+            listOf(
+                ChatMessage("user", "Ola"),
+                ChatMessage("assistant", "Ola, senhor.")
+            )
+        )
+        assertEquals("Resposta a: Ola", reply.reply)
+        val sent = JSONObject(lastBody ?: "{}").getJSONArray("messages")
+        assertEquals(1, sent.length())
+        assertEquals("user", sent.getJSONObject(0).getString("role"))
+    }
+
+    @Test
+    fun validationError400IsReportedAndNotRetried() {
+        forcedChatStatus = 400
+        forcedChatResponse = """{"error":"Envia entre 1 e 12 mensagens."}"""
+        val client = KairoApiClient(
+            baseUrl = baseUrl,
+            mode = ApiMode.SIMPLE,
+            tokenProvider = { "token-de-teste" }
+        )
+        val error = try {
+            client.simpleChat(listOf(ChatMessage("user", "Ola")))
+            null
+        } catch (e: KairoApiException) {
+            e
+        }
+        assertNotNull(error)
+        assertEquals("VALIDATION_ERROR", error!!.code)
+        assertEquals(400, error.httpStatus)
+        assertEquals("Envia entre 1 e 12 mensagens.", error.message)
+        assertEquals(1, chatRequestCount)
     }
 
     @Test

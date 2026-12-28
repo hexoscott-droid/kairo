@@ -31,6 +31,7 @@ AMBIGUA = "AMBIGUA"
 FORA_DE_ESCOPO = "FORA_DE_ESCOPO"
 CONFIRMACAO_SIM = "CONFIRMACAO_SIM"
 CONFIRMACAO_NAO = "CONFIRMACAO_NAO"
+NOTICIAS = "NOTICIAS"
 
 
 @dataclass(frozen=True)
@@ -99,15 +100,101 @@ _CALL_PREP_RE = re.compile(
     r"(?:para|ao|a|pro|pra)\s+(?:o\s+|a\s+)?(.+)$"
 )
 _ALARM_RE = re.compile(
-    r"^(?:cria(?:r)?|cria-me|poe(?:r)?|define(?:r)?|marca(?:r)?|acorda-me)\s+"
-    r"(?:um\s+)?(?:alarme\s+)?(?:para\s+)?(?:as\s+)?(\d{1,2})(?:[:h](\d{1,2}))?$"
+    r"^(?:cria(?:r)?|cria-me|poe(?:r)?|poe-me|define(?:r)?|define-me|marca(?:r)?|"
+    r"programa(?:r)?|acorda-me|quero)\s+"
+    r"(?:um\s+)?(?:alarme\s+)?(?:para\s+)?(?:as\s+)?(\d{1,2})(?:[:h](\d{1,2}))?"
+    r"(?:\s+(todos\s+os\s+dias|diariamente|todos\s+dias))?$"
 )
+_ALARM_STANDALONE_RE = re.compile(
+    r"^(?:um\s+)?alarme\s+(?:para\s+)?(?:as\s+)?(\d{1,2})(?:[:h](\d{1,2}))?"
+    r"(?:\s+(todos\s+os\s+dias|diariamente|todos\s+dias))?$"
+)
+_ALARM_LIST_RE = re.compile(
+    r"^(?:(?:que|quais)\s+(?:(?:os|as)\s+)?(?:meus\s+)?alarmes(?:\s+tenho)?|"
+    r"(?:mostra(?:r)?|mostra-me|consulta(?:r)?|ver|lista(?:r)?|diz-me)\s+"
+    r"(?:(?:os|as)\s+)?(?:meus\s+)?alarmes|"
+    r"(?:tenho|ha)\s+alarmes|alarmes|os meus alarmes)$"
+)
+_ALARM_CANCEL_RE = re.compile(
+    r"^(?:cancela(?:r)?|cancela-me|apaga(?:r)?|elimina(?:r)?|remove(?:r)?|"
+    r"desliga(?:r)?|para(?:r)?)\s+"
+    r"(?:(?:o|os|a|as)\s+)?(?:meu\s+|todos\s+os\s+)?alarme(?:s)?"
+    r"(?:\s+(?:para\s+|das\s+|de\s+|as\s+)?(todos|tudo|\d{1,2}(?:[:h]\d{1,2})?))?$"
+)
+_ALARM_REPEAT_RE = re.compile(
+    r"^(?:repete(?:r)?|repete-me|repetir)\s+"
+    r"(?:(?:o|os|a|as)\s+)?(?:meu\s+)?alarme(?:s)?"
+    r"(?:\s+(?:para\s+|das\s+|de\s+|as\s+)?(todos|\d{1,2}(?:[:h]\d{1,2})?))?"
+    r"(?:\s+(?:todos\s+os\s+dias|diariamente|todos\s+dias))?$"
+)
+_ALARM_REMAINING_RES = [
+    re.compile(
+        r"^(?:quanto|quantos)\s+(?:tempo|minutos?)?\s*falta(?:m)?"
+        r"(?:\s+para\s+(?:o\s+)?alarme"
+        r"(?:\s+(?:para\s+)?(?:as\s+)?(\d{1,2}(?:[:h]\d{1,2})?))?)?$"
+    ),
+    re.compile(
+        r"^falta(?:m)?\s+(?:muito|quanto|quantos\s+minutos?)"
+        r"(?:\s+para\s+(?:o\s+)?alarme(?:\s+(\d{1,2}(?:[:h]\d{1,2}))?))?$"
+    ),
+    re.compile(r"^(?:quanto\s+tempo\s+)?(?:para|ate)\s+(?:o\s+)?alarme$"),
+]
+_FOLLOW_UP_NOW_RE = re.compile(r"^(?:e\s+)?(?:agora|entao|depois)$")
+_NEWS_RE = re.compile(
+    r"\b(?:noticias?|novidades|ultimas\s+noticias|o\s+que\s+ha\s+de\s+novo|"
+    r"o\s+que\s+se\s+passa\s+no\s+mundo)\b"
+)
+_NEWS_TOPIC_RE = re.compile(r"\b(?:sobre|acerca\s+de|de|do|da)\s+(.+)$")
+_APP_ALIASES = {
+    "whatsapp", "whatsap", "zap", "zapzap", "watsap", "whats",
+    "youtube", "yt", "tubas", "you tube", "youtub",
+    "instagram", "insta", "instagran", "gram", "ig",
+    "facebook", "face", "feice", "fb", "feicebook",
+    "chrome", "crom", "navegador", "browser", "internet",
+    "gmail", "email", "correio", "mail", "emails",
+    "spotify", "spoti", "musica", "music",
+    "camera", "camara", "fotografia",
+    "telefone", "phone", "dialer", "marcador",
+    "mensagens", "messages", "sms", "smses",
+    "definicoes", "settings", "configuracoes", "config",
+    "calculadora", "calculator", "calc",
+    "relogio", "clock", "alarme", "despertador",
+    "maps", "mapas", "google maps", "gps",
+    "fotos", "photos", "galeria", "gallery",
+    "play store", "playstore", "loja", "loja de apps",
+}
 
 
 def _normalize_command(text):
     decomposed = unicodedata.normalize("NFD", text.strip().lower())
     plain = "".join(c for c in decomposed if unicodedata.category(c) != "Mn")
-    return re.sub(r"\s+", " ", plain)
+    return re.sub(r"\s+", " ", plain).strip(" ?!.,")
+
+
+def _normalize_alarm_target(raw):
+    if not raw:
+        return ""
+    m = re.match(r"^(\d{1,2})(?:[:h](\d{1,2}))?$", raw.strip())
+    if not m:
+        return ""
+    hour = int(m.group(1))
+    minute = int(m.group(2)) if m.group(2) else 0
+    if 0 <= hour <= 23 and 0 <= minute <= 59:
+        return "%02d:%02d" % (hour, minute)
+    return ""
+
+
+def _alarm_remaining_target(plain):
+    for pat in _ALARM_REMAINING_RES:
+        m = pat.match(plain)
+        if m:
+            raw = m.group(1) if m.groups() else None
+            if raw:
+                norm = _normalize_alarm_target(raw)
+                if norm:
+                    return norm
+            return ""
+    return None
 
 
 def _split_message_body(body):
@@ -239,15 +326,84 @@ def classify(text, context=None):
                 "message": message,
             })
 
-    m = _ALARM_RE.match(plain)
+    m = _ALARM_RE.match(plain) or _ALARM_STANDALONE_RE.match(plain)
     if m:
         hour = int(m.group(1))
         minute = int(m.group(2)) if m.group(2) else 0
         if 0 <= hour <= 23 and 0 <= minute <= 59:
+            repeat_text = m.group(3) if m.lastindex and m.lastindex >= 3 else None
             return Classified(COMANDO_ANDROID, 0.92, text, {
                 "action": "SET_ALARM",
                 "target": "%02d:%02d" % (hour, minute),
+                "repeat": bool(repeat_text),
             })
+
+    if _ALARM_LIST_RE.match(plain):
+        return Classified(COMANDO_ANDROID, 0.92, text, {
+            "action": "LIST_ALARMS", "target": "",
+        })
+
+    m = _ALARM_CANCEL_RE.match(plain)
+    if m:
+        if "todos" in plain or "tudo" in plain:
+            target = "todos"
+        else:
+            target = _normalize_alarm_target(m.group(1)) or "proximo"
+        return Classified(COMANDO_ANDROID, 0.92, text, {
+            "action": "CANCEL_ALARM", "target": target,
+        })
+
+    m = _ALARM_REPEAT_RE.match(plain)
+    if m:
+        target = _normalize_alarm_target(m.group(1)) or "proximo"
+        return Classified(COMANDO_ANDROID, 0.92, text, {
+            "action": "REPEAT_ALARM", "target": target,
+        })
+
+    alarm_target = _alarm_remaining_target(plain)
+    if alarm_target is not None:
+        if alarm_target:
+            return Classified(COMANDO_ANDROID, 0.92, text, {
+                "action": "ALARM_REMAINING", "target": alarm_target,
+            })
+        ctx_alarm = getattr(context, "last_alarm", None) if context else None
+        if ctx_alarm:
+            return Classified(COMANDO_ANDROID, 0.92, text, {
+                "action": "ALARM_REMAINING", "target": ctx_alarm,
+            })
+        return Classified(AMBIGUA, 0.30, text, {
+            "clarify": "Quanto tempo falta para que alarme?",
+        })
+
+    if _FOLLOW_UP_NOW_RE.match(plain):
+        ctx_alarm = getattr(context, "last_alarm", None) if context else None
+        if ctx_alarm:
+            return Classified(COMANDO_ANDROID, 0.90, text, {
+                "action": "ALARM_REMAINING", "target": ctx_alarm,
+            })
+        last_action = getattr(context, "last_action", None) if context else None
+        if last_action == "GET_TIME":
+            return Classified(COMANDO_ANDROID, 0.90, text, {
+                "action": "GET_TIME", "target": "",
+            })
+        return Classified(AMBIGUA, 0.30, text, {
+            "clarify": "Agora? Quer saber as horas ou o tempo que falta para um alarme?",
+        })
+
+    if plain in ("alarme", "um alarme", "alarme para quando", "cria alarme",
+                 "definir alarme", "definir um alarme", "marcar alarme"):
+        return Classified(AMBIGUA, 0.30, text, {
+            "clarify": "Para que horas quer o alarme?",
+        })
+
+    if _NEWS_RE.search(plain):
+        topic = ""
+        tm = _NEWS_TOPIC_RE.search(plain)
+        if tm:
+            topic = tm.group(1).strip()
+            if topic in ("agora", "hoje", "ja"):
+                topic = ""
+        return Classified(NOTICIAS, 0.85, text, {"topic": topic})
 
     # 3. Commands
     target = _try_verbs(t, ABRIR_FRASES, ABRIR_VERBOS)
@@ -260,6 +416,12 @@ def classify(text, context=None):
 
     target = _try_verbs(t, LIGAR_FRASES, LIGAR_VERBOS)
     if target:
+        # Opening an app must never become a phone call, even when the user
+        # says "liga o WhatsApp" instead of "abre o WhatsApp".
+        if _normalize_command(target) in _APP_ALIASES:
+            return Classified(COMANDO_ANDROID, 0.92, text, {
+                "action": "OPEN_APP", "target": target,
+            })
         return Classified(COMANDO_ANDROID, 0.85, text, {"action": "CALL", "target": target})
 
     # 4. Memory delete (before read/write)
