@@ -33,6 +33,7 @@ class DeviceStore:
         self._lock = threading.RLock()
         self._devices = {}
         self._pairings = []
+        self._commands = []
         self._load()
 
     def _load(self):
@@ -51,9 +52,15 @@ class DeviceStore:
                 self._pairings = [p for p in pairings if isinstance(p, dict)]
             else:
                 self._pairings = []
+            commands = data.get("commands", []) if isinstance(data, dict) else []
+            if isinstance(commands, list):
+                self._commands = [c for c in commands if isinstance(c, dict)]
+            else:
+                self._commands = []
         except Exception:
             self._devices = {}
             self._pairings = []
+            self._commands = []
 
     def _save(self):
         folder = os.path.dirname(self.path)
@@ -62,7 +69,11 @@ class DeviceStore:
         tmp = self.path + ".tmp"
         with open(tmp, "w", encoding="utf-8") as f:
             json.dump(
-                {"devices": self._devices, "pairings": self._pairings},
+                {
+                    "devices": self._devices,
+                    "pairings": self._pairings,
+                    "commands": self._commands,
+                },
                 f,
                 ensure_ascii=False,
                 indent=2,
@@ -224,6 +235,47 @@ class DeviceStore:
                 if p.get("requester_device_id") == device_id
                 or p.get("approver_device_id") == device_id
             ]
+
+    def are_paired(self, device_a, device_b, now=None):
+        """True when an active pairing links the two devices."""
+        if not device_a or not device_b or device_a == device_b:
+            return False
+        now = int(time.time() if now is None else now)
+        with self._lock:
+            for p in self._pairings:
+                if p.get("status") != "active":
+                    continue
+                a = p.get("requester_device_id")
+                b = p.get("approver_device_id")
+                if {a, b} == {device_a, device_b}:
+                    return True
+        return False
+
+    # ---------- remote tasks between paired devices ----------
+
+    def find_command(self, task_id):
+        with self._lock:
+            for command in self._commands:
+                if command.get("task_id") == task_id:
+                    return dict(command)
+        return None
+
+    def save_command(self, command):
+        with self._lock:
+            for index, existing in enumerate(self._commands):
+                if existing.get("task_id") == command.get("task_id"):
+                    self._commands[index] = dict(command)
+                    break
+            else:
+                self._commands.append(dict(command))
+            if len(self._commands) > 500:
+                self._commands = self._commands[-500:]
+            self._save()
+            return dict(command)
+
+    def all_commands(self):
+        with self._lock:
+            return [dict(c) for c in self._commands]
 
     def revoke_pairing(self, pairing_id, device_id, now=None):
         now = int(time.time() if now is None else now)

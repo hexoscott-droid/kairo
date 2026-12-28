@@ -29,6 +29,7 @@ class SharedPrefsActionPersistence(context: Context) : ActionPersistence {
                     null
                 },
                 simLabel = pendingObject.optString("sim_label", ""),
+                app = pendingObject.optString("app", ""),
                 id = pendingObject.optString("id", "")
             )
             PersistedActionState(
@@ -58,6 +59,7 @@ class SharedPrefsActionPersistence(context: Context) : ActionPersistence {
                         put("sim_subscription_id", p.simSubscriptionId)
                     }
                     put("sim_label", p.simLabel)
+                    put("app", p.app)
                     put("id", p.id)
                 })
             }

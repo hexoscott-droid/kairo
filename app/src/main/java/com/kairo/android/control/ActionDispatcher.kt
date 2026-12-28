@@ -12,6 +12,7 @@ import com.kairo.android.control.actions.AlarmTimerBackend
 import com.kairo.android.control.actions.AppLauncher
 import com.kairo.android.control.actions.AppRegistry
 import com.kairo.android.control.actions.BatteryAction
+import com.kairo.android.control.actions.CalendarReader
 import com.kairo.android.control.actions.CallController
 import com.kairo.android.control.actions.ConnectivityAction
 import com.kairo.android.control.actions.ContactResolver
@@ -26,6 +27,7 @@ import com.kairo.android.control.actions.SimManager
 import com.kairo.android.control.actions.SimPreferences
 import com.kairo.android.control.actions.TimeAction
 import com.kairo.android.control.actions.TimerOperations
+import com.kairo.android.control.actions.WebSearchAction
 import com.kairo.android.control.permissions.PermissionGuard
 import com.kairo.android.control.permissions.PermissionPolicy
 
@@ -56,6 +58,7 @@ class ActionDispatcher(context: Context) : ActionExecutor {
     private val media = MediaController(appContext)
     private val settings = SettingsController(appContext)
     private val connectivity = ConnectivityAction(appContext)
+    private val webSearch = WebSearchAction(appContext)
 
     val simManager = SimManager(appContext)
     val simPreferences = SimPreferences(appContext)
@@ -75,6 +78,16 @@ class ActionDispatcher(context: Context) : ActionExecutor {
         repeat: Boolean,
         simSubscriptionId: Int?,
         simLabel: String
+    ): Result<String> = executeWithApp(action, target, message, repeat, simSubscriptionId, simLabel, "")
+
+    override fun executeWithApp(
+        action: String,
+        target: String,
+        message: String,
+        repeat: Boolean,
+        simSubscriptionId: Int?,
+        simLabel: String,
+        app: String
     ): Result<String> {
         if (!ActionPolicy.isAllowed(action)) {
             return Result.failure(Exception("acao nao permitida: $action"))
@@ -107,7 +120,9 @@ class ActionDispatcher(context: Context) : ActionExecutor {
                 AccessibilityService.GLOBAL_ACTION_HOME,
                 "Voltei ao inicio."
             )
-            "PREPARE_MESSAGE" -> messaging.prepare(target, message)
+            "PREPARE_MESSAGE" -> messaging.prepare(target, message, app)
+            "LIST_CALENDAR_EVENTS" -> CalendarReader.upcoming(appContext, target.ifBlank { "proximos" })
+            "WEB_SEARCH" -> webSearch.search(target)
             "SET_ALARM" -> {
                 val parsed = AlarmTime.parse(target)
                     ?: return Result.failure(Exception("hora invalida: $target"))

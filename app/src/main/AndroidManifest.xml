@@ -6,6 +6,7 @@
     <uses-permission android:name="android.permission.READ_CONTACTS" />
     <uses-permission android:name="android.permission.CALL_PHONE" />
     <uses-permission android:name="android.permission.READ_PHONE_STATE" />
+    <uses-permission android:name="android.permission.READ_CALENDAR" />
     <uses-permission android:name="android.permission.SCHEDULE_EXACT_ALARM" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
@@ -39,6 +40,14 @@
         <intent>
             <action android:name="android.media.action.MEDIA_PLAY_FROM_SEARCH" />
         </intent>
+        <intent>
+            <action android:name="android.intent.action.WEB_SEARCH" />
+        </intent>
+        <intent>
+            <action android:name="android.intent.action.VIEW" />
+            <data android:scheme="https" android:host="wa.me" />
+        </intent>
+        <package android:name="com.whatsapp" />
     </queries>
 
     <application
@@ -55,6 +64,11 @@
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
         </activity>
+
+        <activity
+            android:name=".ControlPanelActivity"
+            android:exported="false"
+            android:label="@string/panel_title" />
 
         <service
             android:name=".accessibility.KairoAccessibilityService"
@@ -80,6 +94,10 @@
 
         <receiver
             android:name=".control.actions.TimerReceiver"
+            android:exported="false" />
+
+        <receiver
+            android:name=".control.routines.RoutineReceiver"
             android:exported="false" />
 
         <receiver

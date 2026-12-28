@@ -25,6 +25,7 @@ class KairoVoiceService : Service() {
 
     override fun onCreate() {
         super.onCreate()
+        running = true
         createChannel()
     }
 
@@ -50,6 +51,7 @@ class KairoVoiceService : Service() {
             // Android can refuse a microphone foreground service when the app
             // is not visible or the permission is missing. End the service
             // truthfully instead of pretending the session continues.
+            running = false
             stopSelf()
             return START_NOT_STICKY
         }
@@ -57,6 +59,7 @@ class KairoVoiceService : Service() {
     }
 
     override fun onDestroy() {
+        running = false
         stopForegroundCompat()
         super.onDestroy()
     }
@@ -121,6 +124,10 @@ class KairoVoiceService : Service() {
         const val ACTION_STOP = "com.kairo.android.action.STOP_VOICE_SERVICE"
         private const val CHANNEL_ID = "kairo_voice_session"
         private const val NOTIFICATION_ID = 7001
+
+        @Volatile
+        var running: Boolean = false
+            private set
 
         fun start(context: Context) {
             try {

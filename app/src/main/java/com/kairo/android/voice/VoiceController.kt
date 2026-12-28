@@ -63,6 +63,11 @@ class VoiceController(
 
     fun isAvailable(): Boolean = stt.isAvailable()
 
+    /** User preference: 0.5 (slow) to 2.0 (fast). */
+    fun setSpeechRate(rate: Float) {
+        tts.setRate(rate.coerceIn(0.5f, 2.0f))
+    }
+
     fun startSession(onUtterance: (String) -> Unit) {
         sessionGeneration++
         listenGeneration++

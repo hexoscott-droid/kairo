@@ -42,7 +42,9 @@ object ActionPolicy {
         "MEDIA_PAUSE",
         "MEDIA_NEXT",
         "MEDIA_PREVIOUS",
-        "GET_CONNECTIVITY"
+        "GET_CONNECTIVITY",
+        "LIST_CALENDAR_EVENTS",
+        "WEB_SEARCH"
     )
 
     val CONFIRMATION_REQUIRED: Set<String> = setOf(

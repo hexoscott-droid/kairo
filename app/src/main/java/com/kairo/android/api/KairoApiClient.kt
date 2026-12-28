@@ -29,7 +29,9 @@ class KairoApiClient(
     private val tokenProvider: () -> String? = { null },
     private val connectTimeoutMs: Int = 10_000,
     private val readTimeoutMs: Int = 90_000,
-    private val maxIdempotentRetries: Int = 1
+    private val maxIdempotentRetries: Int = 1,
+    /** Timeout for reading chunks of a stream; does not retry POST. */
+    private val streamReadTimeoutMs: Int = readTimeoutMs
 ) {
     private val baseUrl: String = normalizeBaseUrl(baseUrl)
 
@@ -51,6 +53,8 @@ class KairoApiClient(
             "/api/v1/auth/validate",
             "/api/v1/assistant/chat",
             "/api/v1/assistant/intent",
+            "/api/v1/assistant/tool",
+            "/api/v1/assistant/chat/stream",
             "/api/v1/device/status",
             "/api/v1/health",
             "/api/v1",
@@ -263,6 +267,13 @@ class KairoApiClient(
         val body = JSONObject().apply { put("text", text) }
         val json = request("POST", "/api/v1/assistant/intent", body, authenticated = true)
         val intent = json.optJSONObject("intent") ?: JSONObject()
+        val toolCall = json.optJSONObject("tool_call")
+        val toolArgs = LinkedHashMap<String, String>()
+        toolCall?.optJSONObject("arguments")?.let { args ->
+            for (key in args.keys()) {
+                toolArgs[key] = args.optString(key, "")
+            }
+        }
         return IntentResult(
             intent = intent.optString("intent", "UNKNOWN"),
             application = intent.optString("application", ""),
@@ -272,8 +283,321 @@ class KairoApiClient(
             query = intent.optString("query", ""),
             requiresConfirmation = intent.optBoolean("requires_confirmation", false),
             confidence = intent.optDouble("confidence", 0.0),
-            model = json.optString("model", "")
+            model = json.optString("model", ""),
+            toolName = toolCall?.optString("name", "")?.trim().orEmpty(),
+            toolArguments = toolArgs
         )
+    }
+
+    /** Ask the AI to choose one allowed tool as a structured call. */
+    fun selectTool(text: String, requestId: String? = null): ToolSelection {
+        val body = JSONObject().apply { put("text", text) }
+        val json = request(
+            "POST", "/api/v1/assistant/tool", body,
+            authenticated = true, requestId = requestId
+        )
+        val call = json.optJSONObject("tool_call")
+        val args = LinkedHashMap<String, String>()
+        call?.optJSONObject("arguments")?.let { values ->
+            for (key in values.keys()) args[key] = values.optString(key, "")
+        }
+        return ToolSelection(
+            name = call?.optString("name", "")?.trim().orEmpty(),
+            arguments = args,
+            model = json.optString("model", ""),
+            requestId = json.optString("request_id", requestId.orEmpty())
+        )
+    }
+
+    /**
+     * Streaming chat for the FASE 1 API: POST /api/v1/assistant/chat/stream.
+     *
+     * Each SSE "delta" is passed to [onDelta]. The final reply comes from the
+     * "done" event. Cancelling disconnects the connection, which stops the
+     * server and the Ollama generation.
+     */
+    fun streamChat(
+        message: String,
+        conversationId: String? = null,
+        history: List<Pair<String, String>> = emptyList(),
+        requestId: String? = null,
+        onDelta: (String) -> Unit
+    ): ChatReply {
+        val id = requestId?.takeIf { it.isNotBlank() } ?: UUID.randomUUID().toString()
+        val body = JSONObject().apply {
+            put("message", message)
+            if (!conversationId.isNullOrBlank()) put("conversation_id", conversationId)
+            if (history.isNotEmpty()) {
+                put("history", JSONArray().apply {
+                    for ((role, content) in history) {
+                        put(JSONObject().apply {
+                            put("role", role)
+                            put("content", content)
+                        })
+                    }
+                })
+            }
+        }
+        if (cancelled) throw KairoApiException("CANCELLED", "Pedido cancelado.")
+        val url = try {
+            URL(baseUrl + "/api/v1/assistant/chat/stream")
+        } catch (e: Exception) {
+            throw KairoApiException("INVALID_URL", "URL da API invalida.")
+        }
+        val rawConnection = url.openConnection()
+        val connection = rawConnection as? HttpsURLConnection
+            ?: throw KairoApiException("INSECURE_CONNECTION", "A ligacao a VPS tem de usar HTTPS.")
+        activeConnection = connection
+        try {
+            connection.requestMethod = "POST"
+            connection.connectTimeout = connectTimeoutMs
+            connection.readTimeout = streamReadTimeoutMs
+            connection.useCaches = false
+            connection.instanceFollowRedirects = false
+            connection.doOutput = true
+            connection.setRequestProperty("Accept", "text/event-stream")
+            connection.setRequestProperty("Content-Type", "application/json; charset=utf-8")
+            connection.setRequestProperty("X-Request-Id", id)
+            connection.setRequestProperty("User-Agent", "KAIRO-Android/3.0")
+            val token = tokenProvider()
+            if (token.isNullOrBlank()) {
+                throw KairoApiException("UNAUTHORIZED", "Dispositivo sem token.", 401)
+            }
+            connection.setRequestProperty("Authorization", "Bearer $token")
+            val bytes = body.toString().toByteArray(Charsets.UTF_8)
+            connection.outputStream.use { it.write(bytes) }
+            if (cancelled) throw KairoApiException("CANCELLED", "Pedido cancelado.")
+            val status = connection.responseCode
+            if (status !in 200..299) {
+                val errorRaw = connection.errorStream?.bufferedReader(Charsets.UTF_8)
+                    ?.use { it.readText() }?.trim().orEmpty()
+                val parsed = try {
+                    if (errorRaw.isEmpty()) JSONObject() else JSONObject(errorRaw)
+                } catch (e: Exception) {
+                    JSONObject()
+                }
+                val errorObject = parsed.opt("error") as? JSONObject
+                val code = if (status == 404 || status == 405) {
+                    // An older server without the stream route: let the caller
+                    // fall back to the normal chat endpoint.
+                    "STREAM_UNSUPPORTED"
+                } else {
+                    errorObject?.optString("code", "")?.takeIf { it.isNotBlank() }
+                        ?: when (status) {
+                            401 -> "UNAUTHORIZED"
+                            400, 422 -> "VALIDATION_ERROR"
+                            else -> "HTTP_$status"
+                        }
+                }
+                val text = errorObject?.optString("message", "")?.trim().orEmpty()
+                    .ifBlank { "Erro da VPS ($status)." }
+                if (status == 401) tokenProvider()?.let { }
+                throw KairoApiException(code, text, status)
+            }
+            val contentType = connection.contentType?.lowercase().orEmpty()
+            if (!contentType.contains("text/event-stream")) {
+                // An old server that answers JSON instead of SSE: read the body
+                // as a normal stream-unsupported signal so the caller can fall back.
+                val raw = connection.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
+                val parsed = try {
+                    JSONObject(raw.trim())
+                } catch (e: Exception) {
+                    JSONObject()
+                }
+                val reply = parsed.optString("reply", "").trim()
+                if (reply.isNotEmpty()) {
+                    onDelta(reply)
+                    return ChatReply(
+                        reply = reply,
+                        model = parsed.optString("model", ""),
+                        conversationId = parsed.optString("conversation_id", ""),
+                        done = true,
+                        requestId = parsed.optString("request_id", id),
+                        structured = false
+                    )
+                }
+                throw KairoApiException(
+                    "STREAM_UNSUPPORTED",
+                    "A VPS nao suportou streaming.",
+                    status
+                )
+            }
+            val reader = connection.inputStream.bufferedReader(Charsets.UTF_8)
+            var eventName = ""
+            val dataLines = StringBuilder()
+            var replyText = StringBuilder()
+            var model = ""
+            var conversation = conversationId.orEmpty()
+            var doneReply: ChatReply? = null
+
+            fun dispatch() {
+                val name = eventName.trim()
+                val data = dataLines.toString().trim()
+                eventName = ""
+                dataLines.setLength(0)
+                if (name.isEmpty() || data.isEmpty()) return
+                val json = try {
+                    JSONObject(data)
+                } catch (e: Exception) {
+                    return
+                }
+                when (name) {
+                    "meta" -> {
+                        model = json.optString("model", model)
+                        conversation = json.optString("conversation_id", conversation)
+                    }
+                    "delta" -> {
+                        val text = json.optString("text", "")
+                        if (text.isNotEmpty()) {
+                            replyText.append(text)
+                            try {
+                                onDelta(text)
+                            } catch (e: Exception) {
+                                // A UI callback error must not break the request.
+                            }
+                        }
+                    }
+                    "done" -> {
+                        val reply = json.optString("reply", replyText.toString()).trim()
+                        doneReply = ChatReply(
+                            reply = reply,
+                            model = json.optString("model", model),
+                            conversationId = json.optString("conversation_id", conversation),
+                            done = true,
+                            requestId = json.optString("request_id", id),
+                            structured = true
+                        )
+                    }
+                    "error" -> {
+                        val error = json.optJSONObject("error")
+                        val code = error?.optString("code", "")?.takeIf { it.isNotBlank() }
+                            ?: "AI_UNAVAILABLE"
+                        val message = error?.optString("message", "")?.trim().orEmpty()
+                            .ifBlank { "A IA da VPS esta indisponivel." }
+                        throw KairoApiException(code, message, null)
+                    }
+                }
+            }
+
+            while (true) {
+                if (cancelled) throw KairoApiException("CANCELLED", "Pedido cancelado.")
+                val line = reader.readLine() ?: break
+                when {
+                    line.isEmpty() -> dispatch()
+                    line.startsWith("event:") -> eventName = line.removePrefix("event:").trim()
+                    line.startsWith("data:") -> {
+                        if (dataLines.isNotEmpty()) dataLines.append('\n')
+                        dataLines.append(line.removePrefix("data:").trim())
+                    }
+                }
+            }
+            if (dataLines.isNotEmpty() || eventName.isNotEmpty()) dispatch()
+            doneReply?.let { return it }
+            val accumulated = replyText.toString().trim()
+            if (accumulated.isEmpty()) {
+                throw KairoApiException("INVALID_RESPONSE", "Resposta vazia da VPS.", 200)
+            }
+            return ChatReply(
+                reply = accumulated,
+                model = model,
+                conversationId = conversation,
+                done = true,
+                requestId = id,
+                structured = false
+            )
+        } catch (e: KairoApiException) {
+            throw e
+        } catch (e: IOException) {
+            if (cancelled) throw KairoApiException("CANCELLED", "Pedido cancelado.")
+            throw KairoApiException("NETWORK_ERROR", "Sem ligacao a VPS.")
+        } finally {
+            if (activeConnection === connection) activeConnection = null
+            try {
+                connection.disconnect()
+            } catch (_: Exception) {
+                // Ignore close errors.
+            }
+        }
+    }
+
+    /** Remote tasks between paired devices. */
+    fun sendRemoteTask(
+        targetDeviceId: String,
+        tool: String,
+        arguments: Map<String, String> = emptyMap(),
+        taskId: String? = null,
+        ttlSeconds: Int? = null
+    ): RemoteSendResult {
+        val body = JSONObject().apply {
+            put("target_device_id", targetDeviceId)
+            put("tool", tool)
+            put("arguments", JSONObject(arguments))
+            if (!taskId.isNullOrBlank()) put("task_id", taskId)
+            if (ttlSeconds != null) put("ttl_seconds", ttlSeconds)
+        }
+        val json = request("POST", "/api/v1/remote/send", body, authenticated = true)
+        return RemoteSendResult(
+            taskId = json.optString("task_id", ""),
+            status = json.optString("status", "queued"),
+            targetOnline = json.optBoolean("target_online", false),
+            expiresAt = json.optLong("expires_at", 0L),
+            duplicate = json.optBoolean("duplicate", false)
+        )
+    }
+
+    fun pollRemoteTasks(): List<RemoteTaskInfo> {
+        val json = request(
+            "POST", "/api/v1/remote/poll", JSONObject(), authenticated = true
+        )
+        val array = json.optJSONArray("tasks") ?: JSONArray()
+        return (0 until array.length()).mapNotNull { index ->
+            val obj = array.optJSONObject(index) ?: return@mapNotNull null
+            val args = LinkedHashMap<String, String>()
+            obj.optJSONObject("arguments")?.let { values ->
+                for (key in values.keys()) args[key] = values.optString(key, "")
+            }
+            RemoteTaskInfo(
+                taskId = obj.optString("task_id", ""),
+                fromDeviceId = obj.optString("from_device_id", ""),
+                fromDeviceName = obj.optString("from_device_name", ""),
+                tool = obj.optString("tool", ""),
+                arguments = args,
+                createdAt = obj.optLong("created_at", 0L),
+                expiresAt = obj.optLong("expires_at", 0L)
+            )
+        }
+    }
+
+    fun reportRemoteResult(taskId: String, status: String, message: String = ""): Boolean {
+        val body = JSONObject().apply {
+            put("task_id", taskId)
+            put("status", status)
+            put("message", message.take(1000))
+        }
+        val json = request("POST", "/api/v1/remote/result", body, authenticated = true)
+        return json.optBoolean("ok", false)
+    }
+
+    fun remoteHistory(): List<RemoteHistoryItem> {
+        val json = request(
+            "GET", "/api/v1/remote/history", authenticated = true, idempotent = true
+        )
+        val array = json.optJSONArray("history") ?: JSONArray()
+        return (0 until array.length()).mapNotNull { index ->
+            val obj = array.optJSONObject(index) ?: return@mapNotNull null
+            RemoteHistoryItem(
+                taskId = obj.optString("task_id", ""),
+                direction = obj.optString("direction", ""),
+                fromDeviceName = obj.optString("from_device_name", ""),
+                toDeviceName = obj.optString("to_device_name", ""),
+                tool = obj.optString("tool", ""),
+                status = obj.optString("status", ""),
+                resultMessage = obj.optString("result_message", ""),
+                createdAt = obj.optLong("created_at", 0L),
+                completedAt = obj.optLong("completed_at", 0L),
+                targetOnline = obj.optBoolean("target_online", false)
+            )
+        }
     }
 
     fun deviceStatus(): DeviceStatus {
@@ -339,7 +663,8 @@ class KairoApiClient(
         createdAt = json.optLong("created_at", 0L),
         approvedAt = json.optLong("approved_at", 0L),
         revokedAt = json.optLong("revoked_at", 0L),
-        codeExpiresAt = json.optLong("code_expires_at", 0L)
+        codeExpiresAt = json.optLong("code_expires_at", 0L),
+        online = json.optBoolean("online", false)
     )
 
     private fun isV1Health(json: JSONObject): Boolean {
@@ -473,7 +798,7 @@ class KairoApiClient(
             connection.instanceFollowRedirects = false
             connection.setRequestProperty("Accept", "application/json")
             connection.setRequestProperty("X-Request-Id", requestId)
-            connection.setRequestProperty("User-Agent", "KAIRO-Android/2.0")
+            connection.setRequestProperty("User-Agent", "KAIRO-Android/3.0")
 
             if (authenticated) {
                 val token = explicitToken ?: tokenProvider()

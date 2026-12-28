@@ -143,6 +143,35 @@ Resposta:
 
 Intenções permitidas: `OPEN_APP`, `CLOSE_APP`, `CALL`, `SEND_MESSAGE`, `READ_NOTIFICATIONS`, `SET_VOLUME`, `SET_BRIGHTNESS`, `OPEN_SETTINGS`, `SEARCH`, `GET_TIME`, `GET_DATE`, `GET_BATTERY`, `MEMORY_REMEMBER`, `MEMORY_FORGET`, `CHAT`, `UNKNOWN`.
 Campos desconhecidos são removidos. `SEND_MESSAGE` força `requires_confirmation=true`.
+Aceita `X-Request-Id` (devolvido como `request_id`). Pode incluir `tool_call` validado contra a lista fixa de ferramentas (ver abaixo).
+
+### POST /api/v1/assistant/tool
+
+Protegido. A IA escolhe uma ferramenta do catálogo fixo; nunca recebe código nem comandos de shell.
+
+Pedido: `{"text": "abre o whatsapp"}`
+
+Resposta: `{"ok": true, "tool_call": {"name": "OPEN_APP", "arguments": {"app": "WhatsApp"}, "requires_confirmation": false}, "model": "gemma3:4b", "request_id": "..."}`
+
+Ferramentas permitidas: `ALARM_REMAINING`, `CALL`, `CANCEL_ALARM`, `CANCEL_TASK`, `CANCEL_TIMER`, `GET_BATTERY`, `GET_CONNECTIVITY`, `GET_DATE`, `GET_SIM_INFO`, `GET_TIME`, `GET_VOLUME`, `GO_BACK`, `GO_HOME`, `LIST_ALARMS`, `LIST_CALENDAR_EVENTS`, `LIST_TASKS`, `LIST_TIMERS`, `MEDIA_NEXT`, `MEDIA_PAUSE`, `MEDIA_PLAY`, `MEDIA_PREVIOUS`, `OPEN_APP`, `OPEN_SETTINGS`, `PREPARE_MESSAGE`, `READ_NOTIFICATIONS`, `READ_SCREEN`, `RESOLVE_CONTACT`, `SET_ALARM`, `SET_TIMER`, `SET_VOLUME`, `WEB_SEARCH`.
+Nome desconhecido, argumentos inválidos ou texto com tentativa de injecção devolvem `tool_call: null`. O telefone volta a validar localmente antes de executar.
+
+### POST /api/v1/assistant/chat/stream
+
+Protegido. Resposta `text/event-stream` com os eventos `meta`, `delta`, `done` ou `error`.
+
+```
+event: meta
+data: {"model":"gemma3:4b","conversation_id":"...","request_id":"..."}
+
+event: delta
+data: {"text":"Ola "}
+
+event: done
+data: {"ok":true,"reply":"Ola Senhor.","model":"gemma3:4b","conversation_id":"...","request_id":"...","done":true}
+```
+
+O cancelamento do lado do cliente fecha a ligação e o servidor pára o gerador Ollama. O mesmo `X-Request-Id` durante 5 minutos devolve a resposta em cache sem voltar a chamar o modelo. Se o servidor for antigo (404/405), a app usa `/assistant/chat` automaticamente.
 
 ### GET /api/v1/device/status
 
@@ -162,10 +191,19 @@ Cada dispositivo tem de autorizar o emparelhamento. O dispositivo que inicia rec
 
 - `POST /api/v1/pairing/request` (protegido). Corpo `{}` ou `{"target_device_id": "device-002"}`. Resposta 201 com `pairing_id`, `code` e `expires_at`.
 - `POST /api/v1/pairing/approve` (protegido). Corpo `{"code": "123456"}`. O próprio dispositivo que pediu não pode aprovar. Cinco códigos errados bloqueiam tentativas durante 10 minutos.
-- `GET /api/v1/pairing` (protegido). Lista os emparelhamentos em que o dispositivo é parte, com `peer_device_id`, `peer_device_name` e `status` (`pending`, `active`, `expired`, `revoked`).
+- `GET /api/v1/pairing` (protegido). Lista os emparelhamentos em que o dispositivo é parte, com `peer_device_id`, `peer_device_name`, `online` e `status` (`pending`, `active`, `expired`, `revoked`). `online` usa uma janela de 120 segundos desde o último pedido autenticado.
 - `POST /api/v1/pairing/revoke` (protegido). Corpo `{"pairing_id": "..."}`. Só o requerente ou o aprovador podem revogar.
 
-Isto prepara a relação segura entre telefones. Ainda não existe execução remota de acções: qualquer controlo futuro terá de exigir autorização explícita e revogável em cada pedido.
+### Tarefas remotas entre telefones emparelhados
+
+Só funcionam entre dispositivos com emparelhamento `active`. Só ferramentas de informação são aceites: `GET_TIME`, `GET_DATE`, `GET_BATTERY`, `GET_CONNECTIVITY`, `LIST_ALARMS`, `LIST_TIMERS`, `GET_VOLUME`, `READ_NOTIFICATIONS`. O telefone que recebe volta a aplicar a sua própria lista local de ferramentas autorizadas (desligada por omissão no painel).
+
+- `POST /api/v1/remote/send` (protegido). Corpo `{"target_device_id": "device-b", "tool": "GET_BATTERY", "arguments": {}, "task_id": "task-...", "ttl_seconds": 300}`. `ttl_seconds` entre 30 e 3600. Resposta 201 com `task_id`, `status`, `target_online`, `expires_at`, `duplicate`. Repetir o mesmo `task_id` com o mesmo remetente, destino e ferramenta devolve 200 com `duplicate: true` e não cria outra tarefa; outro uso do mesmo `task_id` devolve 409 `TASK_CONFLICT`. Sem emparelhamento activo: 403 `NOT_PAIRED`; ferramenta fora da lista: 422 `TOOL_NOT_ALLOWED`; argumentos inválidos: 422 `INVALID_TOOL_CALL`.
+- `POST /api/v1/remote/poll` (protegido, corpo `{}`). Devolve até 10 tarefas `queued`/`delivered` não expiradas para o dispositivo; a primeira entrega muda o estado para `delivered`; tarefas expiradas passam a `expired` e não são devolvidas.
+- `POST /api/v1/remote/result` (protegido). Corpo `{"task_id": "...", "status": "completed"|"failed", "message": "..."}`. Só o dispositivo de destino pode responder. Um segundo resultado devolve 409 `DUPLICATE_RESULT`; emparelhamento revogado devolve 403 `PAIRING_REVOKED`.
+- `GET /api/v1/remote/history` (protegido). Histórico (até 50) só para os dois dispositivos envolvidos, com `direction` (`sent`/`received`), ferramenta, estado, resultado, nomes e `sender_online`/`target_online`.
+
+Isto permite enviar tarefas e receber resultados. O modelo remoto não pode pedir chamadas, mensagens, alarmes nem alterações de definições.
 
 ## Segurança
 
@@ -174,7 +212,9 @@ Isto prepara a relação segura entre telefones. Ainda não existe execução re
 - Limite de tamanho do corpo (64 KB por omissão) e limite de pedidos por dispositivo.
 - Logs registam método, rota, estado e duração. Não registam tokens, mensagens nem chaves.
 - A API só aceita JSON e valida todos os campos antes de chamar o Ollama.
-- O modelo nunca executa código nem acções no telefone.
+- O modelo nunca executa código nem acções no telefone: só escolhe ferramentas de uma lista fixa; o telefone valida outra vez antes de executar.
+- Histórico e texto com tentativa de prompt injection são filtrados antes de chegar ao modelo; respostas do modelo com injection são descartadas.
+- Tarefas remotas exigem emparelhamento activo, usam `task_id` idempotente e aceitam um único resultado.
 
 ## Testes
 

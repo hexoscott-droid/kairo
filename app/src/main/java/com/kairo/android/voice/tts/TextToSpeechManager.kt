@@ -18,6 +18,7 @@ class TextToSpeechManager(private val context: Context) : VoiceOutput {
     private var onDoneCallback: (() -> Unit)? = null
     private var currentUtteranceId: String? = null
     private var utteranceCounter = 0
+    private var speechRate = 1.0f
     private val main = Handler(Looper.getMainLooper())
 
     override fun init(onReady: () -> Unit) {
@@ -25,6 +26,7 @@ class TextToSpeechManager(private val context: Context) : VoiceOutput {
         tts = TextToSpeech(context) { status ->
             if (status == TextToSpeech.SUCCESS) {
                 selectPortugueseLocale()
+                tts?.setSpeechRate(speechRate)
                 tts?.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
                     override fun onStart(utteranceId: String?) {}
                     override fun onDone(utteranceId: String?) {
@@ -81,6 +83,15 @@ class TextToSpeechManager(private val context: Context) : VoiceOutput {
     }
 
     fun isSpeaking(): Boolean = currentUtteranceId != null
+
+    override fun setRate(rate: Float) {
+        speechRate = rate.coerceIn(0.5f, 2.0f)
+        try {
+            tts?.setSpeechRate(speechRate)
+        } catch (_: Exception) {
+            // TTS not ready yet; applied when it initializes.
+        }
+    }
 
     override fun speak(text: String, onDone: (() -> Unit)?) {
         if (!ready) {

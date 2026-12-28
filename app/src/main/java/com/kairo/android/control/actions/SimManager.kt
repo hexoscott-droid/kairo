@@ -86,6 +86,30 @@ object SimPolicy {
         return ordered[index - 1]
     }
 
+    /** Full status text: active SIMs, preferred SIM and alternatives. */
+    fun status(sims: List<SimInfo>, preferredId: Int?): String {
+        val ordered = ordered(sims)
+        if (ordered.isEmpty()) return "Nao encontrei SIM ativos neste telefone."
+        val parts = ordered.mapIndexed { index, sim ->
+            val slot = if (sim.slotIndex >= 0) " na ranhura ${sim.slotIndex + 1}" else ""
+            "${index + 1}. ${label(sim, ordered)}: ${sim.carrierName}$slot"
+        }
+        val preferred = when (preferredId) {
+            null -> "Perguntar quando houver dois SIM."
+            DEFAULT_SIM -> "SIM predefinido do Android."
+            else -> {
+                val found = ordered.firstOrNull { it.subscriptionId == preferredId }
+                if (found != null) {
+                    "${label(found, ordered)}."
+                } else {
+                    "Preferencia indisponivel. " +
+                        "Alternativas: ${ordered.joinToString(", ") { label(it, ordered) }}."
+                }
+            }
+        }
+        return "SIM ativos: ${parts.joinToString("; ")}. Preferencia: $preferred"
+    }
+
     const val DEFAULT_SIM = -1
 }
 

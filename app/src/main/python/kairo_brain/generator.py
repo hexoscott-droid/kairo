@@ -60,12 +60,14 @@ def generate(classified: Classified, context) -> BrainOutput:
             "GET_TIME", "GET_DATE", "GET_BATTERY", "READ_SCREEN",
             "READ_NOTIFICATIONS", "GO_BACK", "GO_HOME", "GET_SIM_INFO",
             "GET_VOLUME", "GET_CONNECTIVITY", "LIST_ALARMS", "LIST_TIMERS",
+            "LIST_CALENDAR_EVENTS", "LIST_TASKS",
         ):
+            direct_params = {"target": target} if action == "LIST_CALENDAR_EVENTS" else {}
             return SpeakAndAct(
                 text="",
                 intention=Intention(
                     type="COMANDO_ANDROID", action=action,
-                    params={}, confidence=conf,
+                    params=direct_params, confidence=conf,
                 ),
             )
         params = {"target": target}
@@ -91,6 +93,10 @@ def generate(classified: Classified, context) -> BrainOutput:
             ack = "A ajustar o volume."
         elif action.startswith("MEDIA_"):
             ack = "A controlar a musica."
+        elif action == "WEB_SEARCH":
+            ack = "A abrir a pesquisa no navegador."
+        elif action == "CANCEL_TASK":
+            ack = "A cancelar a tarefa."
         else:
             ack = P.ACK_GENERIC
         if conf < THRESHOLD_DIRECT:

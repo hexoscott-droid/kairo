@@ -38,9 +38,29 @@ class ApiSettings(context: Context) {
         prefs.edit().remove(KEY_MODE).apply()
     }
 
+    /** Configurable network timeouts; invalid values fall back to defaults. */
+    fun connectTimeoutMs(): Int =
+        prefs.getInt(KEY_CONNECT_TIMEOUT, DEFAULT_CONNECT_TIMEOUT_MS)
+            .coerceIn(1_000, 30_000)
+
+    fun readTimeoutMs(): Int =
+        prefs.getInt(KEY_READ_TIMEOUT, DEFAULT_READ_TIMEOUT_MS)
+            .coerceIn(5_000, 180_000)
+
+    fun saveTimeouts(connectMs: Int, readMs: Int) {
+        prefs.edit()
+            .putInt(KEY_CONNECT_TIMEOUT, connectMs.coerceIn(1_000, 30_000))
+            .putInt(KEY_READ_TIMEOUT, readMs.coerceIn(5_000, 180_000))
+            .apply()
+    }
+
     companion object {
         private const val PREFS = "kairo_api_settings"
         private const val KEY_BASE_URL = "base_url"
         private const val KEY_MODE = "api_mode"
+        private const val KEY_CONNECT_TIMEOUT = "connect_timeout_ms"
+        private const val KEY_READ_TIMEOUT = "read_timeout_ms"
+        const val DEFAULT_CONNECT_TIMEOUT_MS = 10_000
+        const val DEFAULT_READ_TIMEOUT_MS = 90_000
     }
 }

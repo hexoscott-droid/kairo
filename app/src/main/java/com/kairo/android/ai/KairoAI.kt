@@ -218,6 +218,153 @@ class KairoAI(context: Context) {
         }
     }
 
+    /**
+     * Sends one user message and streams the reply through [onDelta].
+     *
+     * On the FASE 1 API it uses POST /api/v1/assistant/chat/stream. If the
+     * server does not support streaming it falls back once to the normal
+     * chat endpoint. Cancelling disconnects the request. Network failures
+     * keep the same request id for a safe retry.
+     */
+    fun chatStream(
+        message: String,
+        screenContext: String? = null,
+        newTopic: Boolean = false,
+        onDelta: (String) -> Unit
+    ): ApiResult<ChatReply> {
+        if (settings.mode() == ApiMode.SIMPLE) {
+            return chat(message, screenContext, newTopic)
+        }
+        if (!inFlight.compareAndSet(false, true)) {
+            return ApiResult.Failure("BUSY", "Ja existe um pedido em curso.")
+        }
+        synchronized(pendingLock) { pendingChat = null }
+        val requestId = UUID.randomUUID().toString()
+        val api = try {
+            client(settings.mode())
+        } catch (e: KairoApiException) {
+            inFlight.set(false)
+            return ApiResult.Failure(e.code, e.message ?: "API nao configurada.")
+        } catch (e: Exception) {
+            inFlight.set(false)
+            return ApiResult.Failure("ERROR", e.message ?: "Erro inesperado.")
+        }
+        activeClient = api
+        var result: ApiResult<ChatReply>? = null
+        try {
+            val snapshot = if (newTopic) emptyList() else
+                synchronized(historyLock) { history.toList() }
+            val pairs = snapshot.takeLast(MAX_V1_HISTORY).map { it.role to it.content }
+            var streamed = false
+            result = try {
+                val reply = api.streamChat(
+                    message = message,
+                    conversationId = conversationId,
+                    history = pairs,
+                    requestId = requestId,
+                    onDelta = { delta ->
+                        streamed = true
+                        onDelta(delta)
+                    }
+                )
+                ApiResult.Success(reply)
+            } catch (e: KairoApiException) {
+                if (e.httpStatus == 401) tokenStore.clearToken()
+                if (e.code == "STREAM_UNSUPPORTED") {
+                    try {
+                        val reply = api.chat(
+                            message = message,
+                            conversationId = conversationId,
+                            history = pairs,
+                            requestId = requestId
+                        )
+                        onDelta(reply.reply)
+                        ApiResult.Success(reply.copy(structured = false))
+                    } catch (e2: KairoApiException) {
+                        if (e2.httpStatus == 401) tokenStore.clearToken()
+                        ApiResult.Failure(e2.code, e2.message ?: "Erro da VPS.", e2.httpStatus)
+                    }
+                } else {
+                    ApiResult.Failure(e.code, e.message ?: "Erro da VPS.", e.httpStatus)
+                }
+            } catch (e: Exception) {
+                if (streamed) {
+                    ApiResult.Failure("STREAM_ERROR", e.message ?: "Stream interrompido.")
+                } else {
+                    ApiResult.Failure("ERROR", e.message ?: "Erro inesperado.")
+                }
+            }
+        } finally {
+            if (activeClient === api) activeClient = null
+            inFlight.set(false)
+        }
+        val finalResult = result ?: ApiResult.Failure("ERROR", "Erro inesperado.")
+        if (finalResult is ApiResult.Success) {
+            appendHistory(message, finalResult.value.reply)
+            clearPendingIfMatches(requestId)
+        } else if (finalResult is ApiResult.Failure) {
+            when {
+                finalResult.code == "NETWORK_ERROR" -> {
+                    synchronized(pendingLock) {
+                        pendingChat = PendingChat(message, screenContext, requestId, newTopic)
+                    }
+                }
+                finalResult.code == "STREAM_ERROR" -> {
+                    clearPendingIfMatches(requestId)
+                }
+                else -> clearPendingIfMatches(requestId)
+            }
+        }
+        return finalResult
+    }
+
+    /** Remote tasks between paired phones (server endpoints). */
+    fun sendRemoteTask(
+        targetDeviceId: String,
+        tool: String,
+        arguments: Map<String, String> = emptyMap()
+    ): ApiResult<com.kairo.android.api.RemoteSendResult> = call {
+        withAuth { client(settings.mode()).sendRemoteTask(targetDeviceId, tool, arguments) }
+    }
+
+    fun pollRemoteTasks(): ApiResult<List<com.kairo.android.api.RemoteTaskInfo>> = call {
+        withAuth {
+            if (settings.mode() != ApiMode.V1) {
+                throw KairoApiException("NOT_SUPPORTED", "A API simples nao tem tarefas remotas.")
+            }
+            client(settings.mode()).pollRemoteTasks()
+        }
+    }
+
+    fun reportRemoteResult(taskId: String, status: String, message: String): ApiResult<Boolean> = call {
+        withAuth { client(settings.mode()).reportRemoteResult(taskId, status, message) }
+    }
+
+    fun remoteHistory(): ApiResult<List<com.kairo.android.api.RemoteHistoryItem>> = call {
+        withAuth {
+            if (settings.mode() != ApiMode.V1) {
+                throw KairoApiException("NOT_SUPPORTED", "A API simples nao tem historico remoto.")
+            }
+            client(settings.mode()).remoteHistory()
+        }
+    }
+
+    fun listPairings(): ApiResult<List<com.kairo.android.api.PairingInfo>> = call {
+        withAuth { client(settings.mode()).listPairings() }
+    }
+
+    fun revokePairing(pairingId: String): ApiResult<Boolean> = call {
+        withAuth { client(settings.mode()).revokePairing(pairingId) }
+    }
+
+    fun createPairingRequest(targetDeviceId: String? = null): ApiResult<com.kairo.android.api.PairingRequest> = call {
+        withAuth { client(settings.mode()).createPairingRequest(targetDeviceId) }
+    }
+
+    fun approvePairing(code: String): ApiResult<com.kairo.android.api.PairingInfo> = call {
+        withAuth { client(settings.mode()).approvePairing(code) }
+    }
+
     fun clearConversation() {
         synchronized(historyLock) { history.clear() }
         synchronized(pendingLock) { pendingChat = null }
@@ -384,7 +531,10 @@ class KairoAI(context: Context) {
         return KairoApiClient(
             baseUrl = url,
             mode = mode,
-            tokenProvider = { tokenStore.loadToken() }
+            tokenProvider = { tokenStore.loadToken() },
+            connectTimeoutMs = settings.connectTimeoutMs(),
+            readTimeoutMs = settings.readTimeoutMs(),
+            streamReadTimeoutMs = settings.readTimeoutMs()
         )
     }
 

@@ -35,26 +35,33 @@ class KairoRequestHandler(BaseHTTPRequestHandler):
         # Silence the default stderr access log. We write our own safe log line.
         return
 
+    def _read_body(self):
+        body = b""
+        if self.command == "POST":
+            raw_length = self.headers.get("Content-Length")
+            if raw_length is None:
+                raise ApiError("LENGTH_REQUIRED", "Content-Length em falta.", 411)
+            try:
+                length = int(raw_length)
+            except ValueError:
+                raise ApiError("BAD_REQUEST", "Content-Length invalido.", 400)
+            if length < 0:
+                raise ApiError("BAD_REQUEST", "Content-Length invalido.", 400)
+            if length > self.server.max_body_bytes:
+                self.close_connection = True
+                raise ApiError("PAYLOAD_TOO_LARGE", "Pedido demasiado grande.", 413)
+            if length:
+                body = self.rfile.read(length)
+        return body
+
     def _handle(self):
         started = time.monotonic()
         path = urlsplit(self.path).path
+        if self.command == "POST" and path.rstrip("/") == "/api/v1/assistant/chat/stream":
+            self._handle_stream(started, path)
+            return
         try:
-            body = b""
-            if self.command == "POST":
-                raw_length = self.headers.get("Content-Length")
-                if raw_length is None:
-                    raise ApiError("LENGTH_REQUIRED", "Content-Length em falta.", 411)
-                try:
-                    length = int(raw_length)
-                except ValueError:
-                    raise ApiError("BAD_REQUEST", "Content-Length invalido.", 400)
-                if length < 0:
-                    raise ApiError("BAD_REQUEST", "Content-Length invalido.", 400)
-                if length > self.server.max_body_bytes:
-                    self.close_connection = True
-                    raise ApiError("PAYLOAD_TOO_LARGE", "Pedido demasiado grande.", 413)
-                if length:
-                    body = self.rfile.read(length)
+            body = self._read_body()
             headers = {str(k).lower(): v for k, v in self.headers.items()}
             status, payload = self.server.service.handle(self.command, self.path, headers, body)
         except ApiError as exc:
@@ -80,6 +87,72 @@ class KairoRequestHandler(BaseHTTPRequestHandler):
             elapsed_ms = (time.monotonic() - started) * 1000.0
             # Never log tokens, bodies or message content.
             logger.info("%s %s -> %s (%.1f ms)", self.command, path, status, elapsed_ms)
+
+    def _send_json(self, status, payload):
+        raw = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        try:
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(raw)))
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.end_headers()
+            self.wfile.write(raw)
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+
+    def _handle_stream(self, started, path):
+        """Server-Sent Events for POST /api/v1/assistant/chat/stream."""
+        events = None
+        try:
+            body = self._read_body()
+            headers = {str(k).lower(): v for k, v in self.headers.items()}
+            _, events = self.server.service.open_chat_stream(headers, body)
+        except ApiError as exc:
+            self._send_json(exc.status, error_payload(exc.code, exc.message))
+            return
+        except Exception:
+            logger.exception("Erro inesperado no streaming")
+            self._send_json(500, error_payload("INTERNAL_ERROR", "Erro interno do servidor."))
+            return
+        try:
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Connection", "close")
+            self.send_header("X-Accel-Buffering", "no")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.end_headers()
+            self.close_connection = True
+            for item in events:
+                chunk = (
+                    "event: " + item["event"] + "\n" +
+                    "data: " + json.dumps(item["data"], ensure_ascii=False) + "\n\n"
+                )
+                self.wfile.write(chunk.encode("utf-8"))
+                self.wfile.flush()
+        except (BrokenPipeError, ConnectionResetError):
+            # Phone cancelled or lost connection: closing the generator below
+            # closes the Ollama response.
+            pass
+        except Exception:
+            logger.exception("Erro no envio do stream")
+            try:
+                err = "event: error\ndata: " + json.dumps(
+                    error_payload("STREAM_ERROR", "Erro ao enviar a resposta.")
+                ) + "\n\n"
+                self.wfile.write(err.encode("utf-8"))
+                self.wfile.flush()
+            except Exception:
+                pass
+        finally:
+            if events is not None:
+                try:
+                    events.close()
+                except Exception:
+                    pass
+            elapsed_ms = (time.monotonic() - started) * 1000.0
+            logger.info("%s %s -> 200 (%.1f ms)", self.command, path, elapsed_ms)
 
 
 def create_server(host, port, service, max_body_bytes=65536):

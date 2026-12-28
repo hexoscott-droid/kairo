@@ -33,6 +33,7 @@ data class PendingAction(
     val fromVoice: Boolean = false,
     val simSubscriptionId: Int? = null,
     val simLabel: String = "",
+    val app: String = "",
     val id: String = UUID.randomUUID().toString()
 )
 

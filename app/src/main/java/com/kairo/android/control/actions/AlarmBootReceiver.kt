@@ -3,6 +3,7 @@ package com.kairo.android.control.actions
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import com.kairo.android.control.routines.AndroidRoutineScheduler
 import java.util.TimeZone
 
 /** Re-registers KAIRO alarms after a device reboot (AlarmManager clears them). */
@@ -46,5 +47,8 @@ class AlarmBootReceiver : BroadcastReceiver() {
             }
         }
         timerStorage.save(activeTimers)
+
+        // Daily routines also use AlarmManager and must be restored after boot.
+        AndroidRoutineScheduler.rescheduleAll(context)
     }
 }

@@ -211,6 +211,30 @@ _CONNECTIVITY_RE = re.compile(
     r"(?:qual\s+e\s+|como\s+esta\s+)?(?:o\s+)?(?:estado\s+da\s+)?(?:rede|ligacao|conectividade|internet)|"
     r"estado\s+da\s+(?:rede|ligacao|conectividade))$"
 )
+# KAIRO 3.0 local tools: calendar, browser search and app-level tasks.
+_CALENDAR_RE = re.compile(
+    r"^(?:(?:que|quais)\s+(?:compromissos|eventos|reunioes)(?:\s+tenho)?"
+    r"(?:\s+(hoje|amanha|esta\s+semana|nesta\s+semana))?|"
+    r"(?:tenho|ha)\s+(?:compromissos|eventos|reunioes)(?:\s+(hoje|amanha|esta\s+semana))?|"
+    r"(?:mostra(?:r)?|mostra-me|ver|consulta(?:r)?|le(?:r)?|le-me|diz-me)\s+"
+    r"(?:(?:a|as)\s+)?(?:minha\s+)?(?:agenda|compromissos|eventos)"
+    r"(?:\s+(hoje|amanha|da\s+semana|esta\s+semana))?|"
+    r"(?:a\s+)?minha\s+agenda(?:\s+(hoje|amanha|da\s+semana))?)$"
+)
+_WEB_SEARCH_RE = re.compile(
+    r"^(?:pesquisa(?:r)?|procura(?:r)?|busca(?:r)?)\s+"
+    r"(?:na\s+internet|no\s+google|no\s+navegador|online)\s+(.+)$"
+)
+_TASKS_LIST_RE = re.compile(
+    r"^(?:(?:que|quais)\s+(?:tarefas|rotinas)(?:\s+tenho)?|"
+    r"(?:as\s+)?minhas\s+(?:tarefas|rotinas)|tarefas|tarefas\s+em\s+curso|"
+    r"(?:mostra(?:r)?|mostra-me|lista(?:r)?|ver|consulta(?:r)?)\s+"
+    r"(?:(?:as\s+)?(?:minhas\s+)?(?:tarefas|rotinas)))$"
+)
+_TASK_CANCEL_RE = re.compile(
+    r"^(?:cancela(?:r)?|para(?:r)?|abandona(?:r)?)\s+"
+    r"(?:(?:a|o)\s+)?(?:minha\s+)?(?:tarefa|rotina|plano)(?:\s+em\s+curso)?$"
+)
 _NEWS_RE = re.compile(
     r"\b(?:noticias?|novidades|ultimas\s+noticias|o\s+que\s+ha\s+de\s+novo|"
     r"o\s+que\s+se\s+passa\s+no\s+mundo)\b"
@@ -394,6 +418,33 @@ def classify(text, context=None):
     # and media commands are never mistaken for app names.
     if _SIM_INFO_RE.match(plain):
         return Classified(COMANDO_ANDROID, 0.92, text, {"action": "GET_SIM_INFO", "target": ""})
+    m = _WEB_SEARCH_RE.match(plain)
+    if m:
+        query = m.group(1).strip()
+        if query:
+            return Classified(COMANDO_ANDROID, 0.92, text, {
+                "action": "WEB_SEARCH", "target": query,
+            })
+    m = _CALENDAR_RE.match(plain)
+    if m:
+        when = ""
+        for group in m.groups():
+            if group:
+                when = group
+                break
+        if "semana" in when:
+            target = "semana"
+        elif "hoje" in when:
+            target = "hoje"
+        else:
+            target = "proximos"
+        return Classified(COMANDO_ANDROID, 0.92, text, {
+            "action": "LIST_CALENDAR_EVENTS", "target": target,
+        })
+    if _TASKS_LIST_RE.match(plain):
+        return Classified(COMANDO_ANDROID, 0.92, text, {"action": "LIST_TASKS", "target": ""})
+    if _TASK_CANCEL_RE.match(plain):
+        return Classified(COMANDO_ANDROID, 0.92, text, {"action": "CANCEL_TASK", "target": ""})
     if _CONNECTIVITY_RE.match(plain):
         return Classified(COMANDO_ANDROID, 0.92, text, {"action": "GET_CONNECTIVITY", "target": ""})
     m = _SETTINGS_RE.match(plain)

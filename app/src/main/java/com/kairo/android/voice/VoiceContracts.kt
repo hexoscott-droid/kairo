@@ -28,6 +28,7 @@ interface VoiceOutput {
     fun speak(text: String, onDone: (() -> Unit)?)
     fun stop()
     fun destroy()
+    fun setRate(rate: Float) {}
 }
 
 /** Small scheduler port so the continuous session can be tested on the JVM. */

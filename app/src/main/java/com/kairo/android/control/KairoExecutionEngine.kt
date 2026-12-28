@@ -17,7 +17,9 @@ data class StructuredIntent(
     val simSubscriptionId: Int? = null,
     val simLabel: String = "",
     val requiresConfirmation: Boolean = false,
-    val source: String = "local"
+    val source: String = "local",
+    /** Target app hint chosen by the plan (for example WhatsApp). */
+    val app: String = ""
 )
 
 data class ExecutionResult(
@@ -39,6 +41,17 @@ interface ActionExecutor {
         simSubscriptionId: Int?,
         simLabel: String
     ): Result<String>
+
+    /** Same operation with an optional target app hint (for PREPARE_MESSAGE). */
+    fun executeWithApp(
+        action: String,
+        target: String,
+        message: String,
+        repeat: Boolean,
+        simSubscriptionId: Int?,
+        simLabel: String,
+        app: String
+    ): Result<String> = execute(action, target, message, repeat, simSubscriptionId, simLabel)
 }
 
 /**
@@ -145,13 +158,14 @@ class KairoExecutionEngine(
             )
         }
         return try {
-            val result = executor.execute(
+            val result = executor.executeWithApp(
                 action = intent.action,
                 target = intent.target.trim(),
                 message = intent.message,
                 repeat = intent.repeat,
                 simSubscriptionId = intent.simSubscriptionId,
-                simLabel = intent.simLabel
+                simLabel = intent.simLabel,
+                app = intent.app
             )
             if (result.isSuccess) {
                 ExecutionResult(

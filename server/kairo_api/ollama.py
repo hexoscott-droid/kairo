@@ -94,6 +94,52 @@ class OllamaClient:
     def chat(self, messages):
         return self._chat_content(messages, json_mode=False)
 
+    def chat_stream(self, messages):
+        """Yield content chunks from Ollama with stream=true.
+
+        Closing the generator closes the HTTP response, which stops Ollama
+        when the phone cancels the request.
+        """
+        payload = {
+            "model": self.model,
+            "messages": messages,
+            "stream": True,
+            "options": {"temperature": 0.3},
+        }
+        data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        request = urllib.request.Request(
+            self.base_url + "/api/chat",
+            data=data,
+            headers={"Content-Type": "application/json", "Accept": "application/json"},
+            method="POST",
+        )
+        try:
+            with urllib.request.urlopen(request, timeout=self.timeout) as resp:
+                for raw_line in resp:
+                    line = raw_line.decode("utf-8", errors="replace").strip()
+                    if not line:
+                        continue
+                    try:
+                        parsed = json.loads(line)
+                    except Exception as exc:
+                        raise OllamaError("resposta invalida do ollama") from exc
+                    if not isinstance(parsed, dict):
+                        continue
+                    if parsed.get("error"):
+                        raise OllamaError("ollama respondeu com erro")
+                    message = parsed.get("message")
+                    content = message.get("content") if isinstance(message, dict) else None
+                    if isinstance(content, str) and content:
+                        yield content
+                    if parsed.get("done"):
+                        break
+        except OllamaError:
+            raise
+        except urllib.error.HTTPError as exc:
+            raise OllamaError(f"ollama respondeu com erro http {exc.code}") from exc
+        except (urllib.error.URLError, TimeoutError, OSError) as exc:
+            raise OllamaError("ollama indisponivel") from exc
+
     def intent(self, messages):
         content = self._chat_content(messages, json_mode=True)
         text = content.strip()

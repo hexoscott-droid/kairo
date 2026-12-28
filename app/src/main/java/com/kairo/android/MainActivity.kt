@@ -30,6 +30,7 @@ import com.kairo.android.ai.KairoAI
 import com.kairo.android.api.ApiMode
 import com.kairo.android.api.ApiResult
 import com.kairo.android.api.ChatMessage
+import com.kairo.android.api.RemoteTaskInfo
 import com.kairo.android.api.ServerHealth
 import com.kairo.android.control.ActionDispatcher
 import com.kairo.android.control.ActionPolicy
@@ -45,10 +46,37 @@ import com.kairo.android.control.PendingAction
 import com.kairo.android.control.SharedPrefsActionPersistence
 import com.kairo.android.control.StructuredIntent
 import com.kairo.android.control.actions.AlarmTime
+import com.kairo.android.control.actions.CalendarReader
 import com.kairo.android.control.actions.SimInfo
 import com.kairo.android.control.actions.SimPolicy
 import com.kairo.android.control.actions.SimSelection
+import com.kairo.android.control.context.ContextDecision
+import com.kairo.android.control.context.ContextResolver
+import com.kairo.android.control.context.DialogueContext
+import com.kairo.android.control.context.DialogueContextRules
+import com.kairo.android.control.context.DialogueContextStore
+import com.kairo.android.control.plan.KairoPlanRunner
+import com.kairo.android.control.plan.KairoTaskPlanner
+import com.kairo.android.control.plan.PlanControl
+import com.kairo.android.control.plan.PlanState
+import com.kairo.android.control.plan.PlanStep
+import com.kairo.android.control.plan.PlanStepExecutor
+import com.kairo.android.control.plan.SharedPrefsPlanPersistence
+import com.kairo.android.control.plan.StepResult
+import com.kairo.android.control.plan.TaskPlan
+import com.kairo.android.control.routines.SharedPrefsRoutineStorage
+import com.kairo.android.control.tools.RemotePreferences
+import com.kairo.android.control.tools.RemoteTask
+import com.kairo.android.control.tools.RemoteTaskGate
+import com.kairo.android.control.tools.ToolCall
+import com.kairo.android.control.tools.ToolCatalog
+import com.kairo.android.control.tools.ToolRisk
+import com.kairo.android.memory.EncryptedMemoryBackend
+import com.kairo.android.memory.KairoMemory
 import com.kairo.android.network.NetworkMonitor
+import com.kairo.android.security.ExecutionLimits
+import com.kairo.android.security.OperationLog
+import com.kairo.android.security.SharedPrefsOperationLogPersistence
 import com.kairo.android.ui.CoreOrbView
 import com.kairo.android.ui.OrbMode
 import com.kairo.android.voice.VoiceController
@@ -90,6 +118,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var vpsButton: Button
     private lateinit var a11yButton: Button
     private lateinit var simButton: Button
+    private lateinit var panelButton: Button
     private lateinit var orbView: CoreOrbView
     private lateinit var voice: VoiceController
     private lateinit var dispatcher: ActionDispatcher
@@ -98,6 +127,14 @@ class MainActivity : AppCompatActivity() {
     private lateinit var actions: ActionStateMachine
     private lateinit var engine: KairoExecutionEngine
     private lateinit var conversationStore: ConversationStore
+    private lateinit var dialogueStore: DialogueContextStore
+    private var dialogue = DialogueContext()
+    private lateinit var planner: KairoTaskPlanner
+    private lateinit var planRunner: KairoPlanRunner
+    private lateinit var operationLog: OperationLog
+    private lateinit var memory: KairoMemory
+    private lateinit var remotePreferences: RemotePreferences
+    private var planAuthArmed = false
     private val conversation = ConversationStateMachine()
     private val networkExecutor = Executors.newSingleThreadExecutor()
     private val mainHandler = Handler(Looper.getMainLooper())
@@ -109,6 +146,7 @@ class MainActivity : AppCompatActivity() {
     private var awaitingMessageFor: String? = null
     private var pendingContactAction: PendingAction? = null
     private var pendingPhoneAction: PendingAction? = null
+    private var pendingCalendarAction: PendingAction? = null
     private var pendingCallRequest: PendingCall? = null
     private var pendingCallPermission: PendingCall? = null
     private var awaitingSimCall: PendingCall? = null
@@ -155,12 +193,20 @@ class MainActivity : AppCompatActivity() {
         vpsButton = findViewById(R.id.vpsButton)
         a11yButton = findViewById(R.id.a11yButton)
         simButton = findViewById(R.id.simButton)
+        panelButton = findViewById(R.id.panelButton)
         orbView = findViewById(R.id.orbView)
 
         dispatcher = ActionDispatcher(this)
         actions = ActionStateMachine(persistence = SharedPrefsActionPersistence(this))
         engine = KairoExecutionEngine(dispatcher)
         conversationStore = ConversationStore(this)
+        dialogueStore = DialogueContextStore(this)
+        dialogue = dialogueStore.load()
+        planner = KairoTaskPlanner()
+        planRunner = KairoPlanRunner(SharedPrefsPlanPersistence(this))
+        operationLog = OperationLog(SharedPrefsOperationLogPersistence(this))
+        memory = KairoMemory(EncryptedMemoryBackend(this))
+        remotePreferences = RemotePreferences(this)
         kairoAI = KairoAI(this)
         restoreConversation()
 
@@ -176,6 +222,7 @@ class MainActivity : AppCompatActivity() {
             onTiming = { stage, ms -> Log.d("KAIRO-TIMING", "$stage: ${ms}ms") }
         )
         voice.init()
+        voice.setSpeechRate(memory.snapshot().voiceRate)
 
         networkMonitor = NetworkMonitor(this) { online -> onNetworkChanged(online) }
 
@@ -194,6 +241,9 @@ class MainActivity : AppCompatActivity() {
         vpsButton.setOnClickListener { showVpsDialog() }
         a11yButton.setOnClickListener { showAccessibilityDialog() }
         simButton.setOnClickListener { showSimDialog() }
+        panelButton.setOnClickListener {
+            startActivity(Intent(this, ControlPanelActivity::class.java))
+        }
 
         if (android.os.Build.VERSION.SDK_INT >= 33 &&
             ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) !=
@@ -238,6 +288,10 @@ class MainActivity : AppCompatActivity() {
     override fun onResume() {
         super.onResume()
         updateAccessibilityStatus()
+        if (::memory.isInitialized && ::voice.isInitialized) {
+            voice.setSpeechRate(memory.snapshot().voiceRate)
+        }
+        pollRemoteTasksIfAllowed()
     }
 
     override fun onDestroy() {
@@ -279,6 +333,36 @@ class MainActivity : AppCompatActivity() {
         if (actions.hasPendingConfirmation()) {
             val pending = actions.pending
             setStatus("A aguardar confirmacao: ${pending?.action ?: ""}")
+            // A plan waiting for authorization before the restart continues
+            // with the restored pending confirmation; it is never re-run.
+            if (planRunner.plan?.state == PlanState.WAITING_AUTHORIZATION) {
+                planAuthArmed = true
+                KairoRuntime.taskDescription =
+                    (planRunner.plan?.request ?: "tarefa").take(60) + " (aguardar confirmacao)"
+            }
+        } else if (actions.recoveredExpired &&
+            planRunner.plan?.state == PlanState.WAITING_AUTHORIZATION
+        ) {
+            planRunner.failAuthorization("confirmacao expirou")
+            dialogue.lastPlanId = ""
+            dialogueStore.save(dialogue)
+            KairoRuntime.taskDescription = ""
+        }
+        if (planRunner.recoveredInterrupted) {
+            val notice = planRunner.plan?.error
+                ?: "A tarefa foi interrompida. Nao repeti a etapa em curso."
+            appendHistory("KAIRO", notice)
+            lastReply = notice
+            KairoRuntime.taskDescription = ""
+        } else if (planRunner.canResume()) {
+            val notice = "Uma tarefa ficou por concluir. Diga \"continua a tarefa\" para retomar."
+            appendHistory("KAIRO", notice)
+            lastReply = notice
+            if (dialogue.lastPlanId.isBlank()) {
+                dialogue.lastPlanId = planRunner.plan?.id.orEmpty()
+                dialogueStore.save(dialogue)
+            }
+            KairoRuntime.taskDescription = planRunner.plan?.request?.take(80).orEmpty()
         }
     }
 
@@ -329,7 +413,14 @@ class MainActivity : AppCompatActivity() {
                 respond("Chamada cancelada.")
                 return
             }
-            val chosen = SimPolicy.parseChoice(clean, awaitingSims)
+            val chosen = if (ActionPolicy.normalize(clean).contains("outro")) {
+                SimPolicy.ordered(awaitingSims).firstOrNull {
+                    it.subscriptionId != (dialogue.lastSimSubscriptionId
+                        ?: dispatcher.simPreferences.preferredSubscriptionId())
+                } ?: awaitingSims.firstOrNull()
+            } else {
+                SimPolicy.parseChoice(clean, awaitingSims)
+            }
             if (chosen == null) {
                 respond(SimPolicy.question(awaitingSims))
                 return
@@ -359,7 +450,13 @@ class MainActivity : AppCompatActivity() {
             return
         }
         if (ActionPolicy.isContinueCommand(clean) && !actions.hasPendingConfirmation()) {
-            voice.continueSpeaking()
+            if (planRunner.canResume()) {
+                appendHistory("Voce", clean)
+                renderHistory()
+                resumePlan()
+            } else {
+                voice.continueSpeaking()
+            }
             return
         }
 
@@ -383,12 +480,26 @@ class MainActivity : AppCompatActivity() {
                 }
                 Confirmation.NO -> {
                     actions.cancel()
+                    if (planAuthArmed) {
+                        planAuthArmed = false
+                        planRunner.failAuthorization("autorizacao recusada pelo utilizador")
+                        dialogue.lastPlanId = ""
+                        dialogueStore.save(dialogue)
+                        KairoRuntime.taskDescription = ""
+                    }
                     actionJustFinished = false
                     respond("Cancelado. Nao executei a acao.")
                     return
                 }
                 Confirmation.NONE -> {
                     // A different request replaces the pending confirmation.
+                    if (planAuthArmed) {
+                        planAuthArmed = false
+                        planRunner.cancel()
+                        dialogue.lastPlanId = ""
+                        dialogueStore.save(dialogue)
+                        KairoRuntime.taskDescription = ""
+                    }
                     actions.clearPending()
                 }
             }
@@ -406,6 +517,22 @@ class MainActivity : AppCompatActivity() {
             return
         } else {
             actions.acknowledgeOutcome()
+        }
+
+        if (handleContextDecision(clean)) return
+
+        val planParse = planner.plan(clean)
+        if (planParse.clarification != null) {
+            appendHistory("Voce", clean)
+            renderHistory()
+            respond(planParse.clarification!!)
+            return
+        }
+        if (planParse.plan != null) {
+            appendHistory("Voce", clean)
+            renderHistory()
+            startPlan(planParse.plan!!, clean)
+            return
         }
 
         appendHistory("Voce", clean)
@@ -448,6 +575,18 @@ class MainActivity : AppCompatActivity() {
 
     private fun handleLocalAction(result: BrainResult) {
         val action = result.action
+        if (action == "LIST_TASKS") {
+            respond(describeTasks())
+            return
+        }
+        if (action == "CANCEL_TASK") {
+            val cancelled = planRunner.cancel()
+            dialogue.lastPlanId = ""
+            dialogueStore.save(dialogue)
+            KairoRuntime.taskDescription = ""
+            respond(cancelled.message.ifBlank { "Tarefa cancelada." })
+            return
+        }
         if (!ActionPolicy.isAllowed(action)) {
             respond("Nao posso executar essa acao.")
             return
@@ -494,6 +633,24 @@ class MainActivity : AppCompatActivity() {
                 }
                 executeDirect(action, result.target, result.message, result.repeat)
             }
+            "LIST_CALENDAR_EVENTS" -> {
+                if (!CalendarReader.hasPermission(this)) {
+                    pendingCalendarAction = PendingAction(
+                        action = action,
+                        target = result.target,
+                        message = result.message,
+                        repeat = result.repeat,
+                        fromVoice = voice.isSessionActive
+                    )
+                    ActivityCompat.requestPermissions(
+                        this,
+                        arrayOf(Manifest.permission.READ_CALENDAR),
+                        REQ_READ_CALENDAR
+                    )
+                    return
+                }
+                executeDirect(action, result.target, result.message, result.repeat)
+            }
             else -> executeDirect(action, result.target, result.message, result.repeat)
         }
     }
@@ -509,7 +666,8 @@ class MainActivity : AppCompatActivity() {
         fromVoice: Boolean,
         repeat: Boolean = false,
         simSubscriptionId: Int? = null,
-        simLabel: String = ""
+        simLabel: String = "",
+        app: String = ""
     ) {
         actionJustFinished = false
         if (action != "CALL" && action != "PREPARE_MESSAGE") {
@@ -552,7 +710,8 @@ class MainActivity : AppCompatActivity() {
                     repeat = repeat,
                     fromVoice = fromVoice,
                     simSubscriptionId = simSubscriptionId,
-                    simLabel = simLabel
+                    simLabel = simLabel,
+                    app = app
                 ),
                 question
             )
@@ -583,6 +742,11 @@ class MainActivity : AppCompatActivity() {
             return
         }
         val number = resolved.getOrNull() ?: target
+        if (ActionPolicy.normalize(target) != ActionPolicy.normalize(number)) {
+            dialogue.lastRecipient = target
+        }
+        dialogue.lastRecipientNumber = number
+        dialogueStore.save(dialogue)
         if (action == "CALL") {
             prepareCallFlow(
                 PendingCall(
@@ -603,7 +767,8 @@ class MainActivity : AppCompatActivity() {
                 target = number,
                 message = message,
                 repeat = repeat,
-                fromVoice = fromVoice
+                fromVoice = fromVoice,
+                app = app
             ),
             "Vou preparar uma mensagem para $number: $shown. Confirma?"
         )
@@ -665,6 +830,9 @@ class MainActivity : AppCompatActivity() {
     private fun prepareCallAction(call: PendingCall) {
         val canCall = dispatcher.hasCallPermission()
         val label = call.simLabel.ifBlank { "SIM predefinido do Android" }
+        dialogue.lastSimSubscriptionId = if (canCall) call.simSubscriptionId else null
+        dialogue.lastSimLabel = if (canCall) label else ""
+        dialogueStore.save(dialogue)
         val question = if (canCall) {
             "Vou ligar para ${call.number} usando $label. Confirma?"
         } else {
@@ -734,8 +902,6 @@ class MainActivity : AppCompatActivity() {
             respond("Nao posso executar essa acao.")
             return
         }
-        val started = SystemClock.elapsedRealtime()
-        conversation.force(ConversationState.EXECUTING)
         val intent = StructuredIntent(
             action = pending.action,
             target = pending.target,
@@ -744,10 +910,68 @@ class MainActivity : AppCompatActivity() {
             simSubscriptionId = pending.simSubscriptionId,
             simLabel = pending.simLabel,
             requiresConfirmation = ActionPolicy.requiresConfirmation(pending.action),
-            source = if (pending.fromVoice) "voice" else "local"
+            source = if (pending.fromVoice) "voice" else "local",
+            app = pending.app
         )
+        val startedAt = SystemClock.elapsedRealtime()
+        conversation.force(ConversationState.EXECUTING)
+        setStatus("A executar...")
         val execution = engine.execute(intent, operationId = pending.id)
         if (actions.state == ActionState.EXECUTING) actions.markVerifying()
+        var planNote = ""
+        if (planAuthArmed) {
+            planAuthArmed = false
+            if (execution.success) {
+                val after = planRunner.completeAuthorization(planPlanExecutor())
+                operationLog.record(
+                    "plan",
+                    (after.plan?.request ?: "tarefa").take(40),
+                    if (after.plan?.state == PlanState.COMPLETED) "OK" else "ERRO",
+                    after.message
+                )
+                dialogue.lastPlanId = if (planRunner.canResume()) {
+                    planRunner.plan?.id.orEmpty()
+                } else {
+                    ""
+                }
+                dialogueStore.save(dialogue)
+                KairoRuntime.taskDescription = ""
+                if (after.plan?.state == PlanState.FAILED || after.plan?.state == PlanState.CANCELLED) {
+                    planNote = " " + after.message
+                }
+            } else {
+                planRunner.failAuthorization(execution.message)
+                dialogue.lastPlanId = ""
+                dialogueStore.save(dialogue)
+                KairoRuntime.taskDescription = ""
+                planNote = " A tarefa parou nesta etapa."
+            }
+        }
+        DialogueContextRules.recordIntent(dialogue, intent, execution.success)
+        dialogueStore.save(dialogue)
+        operationLog.record(
+            "action",
+            pending.action,
+            if (execution.success) "OK" else "ERRO",
+            if (execution.success) "concluida" else execution.message
+        )
+        if (execution.success) {
+            when (pending.action) {
+                "OPEN_APP" -> memory.addFavoriteApp(pending.target)
+                "PREPARE_MESSAGE" -> {
+                    val hint = pending.app.lowercase()
+                    if (pending.app.isNotBlank()) {
+                        memory.setCommunicationPreference(
+                            if (hint in setOf("whatsapp", "zap", "whatsap", "watsap", "whats")) {
+                                "whatsapp"
+                            } else {
+                                "sms"
+                            }
+                        )
+                    }
+                }
+            }
+        }
         val reply = if (execution.success) {
             if (actions.state == ActionState.EXECUTING ||
                 actions.state == ActionState.VERIFYING
@@ -755,7 +979,7 @@ class MainActivity : AppCompatActivity() {
                 actions.complete()
             }
             actionJustFinished = true
-            execution.message.ifBlank { "Feito." }
+            execution.message.ifBlank { "Feito." } + planNote
         } else {
             if (actions.state == ActionState.EXECUTING ||
                 actions.state == ActionState.VERIFYING
@@ -767,7 +991,7 @@ class MainActivity : AppCompatActivity() {
         }
         Log.d(
             "KAIRO-TIMING",
-            "action ${pending.action}: ${SystemClock.elapsedRealtime() - started}ms"
+            "action ${pending.action}: ${SystemClock.elapsedRealtime() - startedAt}ms"
         )
         conversation.transition(ConversationState.SPEAKING)
         respond(reply)
@@ -802,13 +1026,37 @@ class MainActivity : AppCompatActivity() {
         startProcessing(getString(R.string.thinking))
         scheduleSlowProgress()
         networkExecutor.execute {
-            val result = kairoAI.chat(text, context, newTopic)
-            runOnUiThread {
-                Log.d(
-                    "KAIRO-TIMING",
-                    "network: ${SystemClock.elapsedRealtime() - networkStartedAt}ms"
-                )
-                finishAi(result, autoRetry = false)
+            if (kairoAI.mode() == ApiMode.V1) {
+                val builder = StringBuilder()
+                val result = kairoAI.chatStream(text, context, newTopic) { delta ->
+                    builder.append(delta)
+                    runOnUiThread {
+                        if (progressScheduled) {
+                            mainHandler.removeCallbacks(slowProgress)
+                            progressScheduled = false
+                        }
+                        val partial = builder.toString().trim()
+                        if (partial.isNotEmpty()) {
+                            setStatus("A responder: " + partial.takeLast(60))
+                        }
+                    }
+                }
+                runOnUiThread {
+                    Log.d(
+                        "KAIRO-TIMING",
+                        "network stream: ${SystemClock.elapsedRealtime() - networkStartedAt}ms"
+                    )
+                    finishAi(result, autoRetry = false)
+                }
+            } else {
+                val result = kairoAI.chat(text, context, newTopic)
+                runOnUiThread {
+                    Log.d(
+                        "KAIRO-TIMING",
+                        "network: ${SystemClock.elapsedRealtime() - networkStartedAt}ms"
+                    )
+                    finishAi(result, autoRetry = false)
+                }
             }
         }
     }
@@ -823,7 +1071,15 @@ class MainActivity : AppCompatActivity() {
                 progressScheduled = false
                 processing = false
                 sendButton.isEnabled = true
-                val mapped = (result as? ApiResult.Success)?.value?.let { AiIntentMapper.map(it) }
+                val value = (result as? ApiResult.Success)?.value
+                val toolCall = value?.takeIf { it.toolName.isNotBlank() }?.let {
+                    ToolCall(it.toolName, it.toolArguments)
+                }
+                if (toolCall != null) {
+                    handleAiToolCall(toolCall)
+                    return@runOnUiThread
+                }
+                val mapped = value?.let { AiIntentMapper.map(it) }
                 if (mapped != null) {
                     handleAiStructuredIntent(mapped)
                 } else {
@@ -966,6 +1222,293 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    // ---------- KAIRO 3.0: context, plans, tools and remote tasks ----------
+
+    private fun handleContextDecision(clean: String): Boolean {
+        val norm = ActionPolicy.normalize(clean)
+        val mentionsSim = norm.contains("sim") || norm.contains("cartao")
+        val sims = if (mentionsSim && dispatcher.hasPhoneStatePermission()) {
+            dispatcher.simManager.activeSims().getOrElse { emptyList() }
+        } else {
+            emptyList()
+        }
+        val decision = ContextResolver.resolve(
+            clean,
+            dialogue,
+            sims,
+            dispatcher.simPreferences.preferredSubscriptionId()
+        )
+        when (decision) {
+            ContextDecision.None -> return false
+            is ContextDecision.Reply -> {
+                appendHistory("Voce", clean)
+                renderHistory()
+                respond(decision.text)
+            }
+            is ContextDecision.OpenLastApp -> {
+                appendHistory("Voce", clean)
+                renderHistory()
+                executeDirect("OPEN_APP", decision.target, "")
+            }
+            is ContextDecision.CallLast -> {
+                appendHistory("Voce", clean)
+                renderHistory()
+                prepareConfirmation("CALL", decision.target, "", voice.isSessionActive)
+            }
+            is ContextDecision.MessageLast -> {
+                appendHistory("Voce", clean)
+                renderHistory()
+                prepareConfirmation(
+                    "PREPARE_MESSAGE", decision.target, decision.message, voice.isSessionActive
+                )
+            }
+            is ContextDecision.UseSim -> {
+                appendHistory("Voce", clean)
+                renderHistory()
+                dispatcher.simPreferences.savePreferredSubscriptionId(decision.sim.subscriptionId)
+                memory.setPreferredSim(decision.sim.subscriptionId)
+                dialogue.lastSimSubscriptionId = decision.sim.subscriptionId
+                dialogue.lastSimLabel = decision.label
+                dialogueStore.save(dialogue)
+                respond("Vou usar ${decision.label} nas chamadas.")
+            }
+            is ContextDecision.ResumeTask -> {
+                appendHistory("Voce", clean)
+                renderHistory()
+                resumePlan()
+            }
+            is ContextDecision.CancelTask -> {
+                appendHistory("Voce", clean)
+                renderHistory()
+                val result = planRunner.cancel()
+                dialogue.lastPlanId = ""
+                dialogueStore.save(dialogue)
+                KairoRuntime.taskDescription = ""
+                respond(result.message.ifBlank { "Tarefa cancelada." })
+            }
+        }
+        return true
+    }
+
+    private fun startPlan(plan: TaskPlan, request: String) {
+        if (planRunner.hasUnfinishedPlan()) planRunner.cancel()
+        val adopted = planRunner.adopt(plan)
+        dialogue.lastPlanId = adopted.id
+        dialogue.lastTaskRequest = request
+        dialogueStore.save(dialogue)
+        KairoRuntime.taskDescription = request.take(80)
+        runCurrentPlan()
+    }
+
+    private fun resumePlan() {
+        if (!planRunner.canResume()) {
+            respond("Nao ha tarefa para continuar.")
+            return
+        }
+        KairoRuntime.taskDescription = planRunner.plan?.request?.take(80).orEmpty()
+        runCurrentPlan()
+    }
+
+    private fun runCurrentPlan() {
+        val result = planRunner.run(planPlanExecutor())
+        handlePlanRunResult(result)
+    }
+
+    private fun handlePlanRunResult(result: com.kairo.android.control.plan.PlanRunResult) {
+        val plan = result.plan
+        if (plan == null) {
+            respond(result.message.ifBlank { "Nao consegui continuar a tarefa." })
+            return
+        }
+        when (plan.state) {
+            PlanState.WAITING_AUTHORIZATION -> {
+                val step = result.authStep
+                if (step == null) {
+                    respond(result.message.ifBlank { "Nao consegui preparar a autorizacao." })
+                    return
+                }
+                planAuthArmed = true
+                KairoRuntime.taskDescription = plan.request.take(60) + " (aguardar confirmacao)"
+                prepareConfirmation(
+                    action = step.action,
+                    target = step.target,
+                    message = step.message,
+                    fromVoice = voice.isSessionActive,
+                    repeat = step.repeat,
+                    app = step.app
+                )
+            }
+            PlanState.COMPLETED -> {
+                operationLog.record("plan", plan.request.take(40), "OK", "tarefa concluida")
+                dialogue.lastPlanId = ""
+                dialogueStore.save(dialogue)
+                KairoRuntime.taskDescription = ""
+                respond(result.message.ifBlank { "Tarefa concluida." })
+            }
+            PlanState.FAILED, PlanState.CANCELLED -> {
+                operationLog.record("plan", plan.request.take(40), "ERRO", plan.error)
+                dialogue.lastPlanId = ""
+                dialogueStore.save(dialogue)
+                KairoRuntime.taskDescription = ""
+                respond(
+                    result.message.ifBlank {
+                        plan.error.ifBlank { "A tarefa nao foi concluida." }
+                    }
+                )
+            }
+            PlanState.RUNNING -> {
+                if (planRunner.canResume()) {
+                    runCurrentPlan()
+                } else {
+                    respond(result.message.ifBlank { "Tarefa concluida." })
+                }
+            }
+        }
+    }
+
+    private fun planPlanExecutor(): PlanStepExecutor = object : PlanStepExecutor {
+        override fun execute(step: PlanStep, control: PlanControl): StepResult {
+            if (control.isCancelled()) return StepResult(false, message = "cancelada")
+            return when (step.action) {
+                "OPEN_APP" -> {
+                    val execution = engine.execute(
+                        StructuredIntent("OPEN_APP", step.target, source = "plan"),
+                        operationId = planRunner.plan?.id.orEmpty() + ":" + step.id
+                    )
+                    if (execution.success) {
+                        dialogue.lastApp = step.target
+                        dialogue.lastIntent = "OPEN_APP"
+                        dialogueStore.save(dialogue)
+                        memory.addFavoriteApp(step.target)
+                        StepResult(true, step.target, execution.message)
+                    } else {
+                        StepResult(false, message = execution.message)
+                    }
+                }
+                "RESOLVE_CONTACT" -> {
+                    val resolved = dispatcher.resolveRecipient(step.target)
+                    if (resolved.isSuccess) {
+                        StepResult(true, resolved.getOrNull().orEmpty(), "")
+                    } else {
+                        StepResult(
+                            false,
+                            message = resolved.exceptionOrNull()?.message
+                                ?: "contacto nao encontrado"
+                        )
+                    }
+                }
+                else -> StepResult(false, message = "etapa ${step.action} nao suportada")
+            }
+        }
+    }
+
+    private fun handleAiToolCall(call: ToolCall) {
+        val validation = ToolCatalog.validate(call)
+        if (validation != null) {
+            respond("Nao posso executar essa ferramenta: $validation.")
+            return
+        }
+        when (call.name) {
+            "LIST_TASKS" -> {
+                respond(describeTasks())
+                return
+            }
+            "CANCEL_TASK" -> {
+                val result = planRunner.cancel()
+                dialogue.lastPlanId = ""
+                dialogueStore.save(dialogue)
+                KairoRuntime.taskDescription = ""
+                respond(result.message.ifBlank { "Tarefa cancelada." })
+                return
+            }
+        }
+        val intent = ToolCatalog.toIntent(call)
+        if (intent == null) {
+            respond("Nao posso executar essa ferramenta.")
+            return
+        }
+        handleAiStructuredIntent(intent)
+    }
+
+    private fun describeTasks(): String {
+        val parts = ArrayList<String>()
+        val plan = planRunner.plan
+        if (plan != null && (plan.state == PlanState.RUNNING || plan.state == PlanState.WAITING_AUTHORIZATION)) {
+            val status = if (plan.state == PlanState.WAITING_AUTHORIZATION) {
+                "a aguardar autorizacao"
+            } else {
+                "em curso"
+            }
+            parts.add("Tarefa: ${plan.request} ($status)")
+        }
+        val routines = SharedPrefsRoutineStorage.manager(this).list()
+        if (routines.isNotEmpty()) {
+            parts.add(
+                "Rotinas: " + routines.joinToString("; ") { r ->
+                    val whenText = if (r.trigger == com.kairo.android.control.routines.RoutineTrigger.DAILY_TIME) {
+                        "as ${r.timeText}"
+                    } else {
+                        "ao abrir ${r.packageOrApp}"
+                    }
+                    "${r.name} $whenText (${if (r.enabled) "ativa" else "pausada"})"
+                }
+            )
+        }
+        return if (parts.isEmpty()) "Nao ha tarefas nem rotinas ativas." else parts.joinToString(". ") + "."
+    }
+
+    private fun pollRemoteTasksIfAllowed() {
+        if (!::kairoAI.isInitialized || !::networkMonitor.isInitialized) return
+        if (!kairoAI.isConfigured() || !kairoAI.hasToken()) return
+        if (kairoAI.mode() != ApiMode.V1 || !networkMonitor.isOnline()) return
+        if (!remotePreferences.isEnabled()) return
+        networkExecutor.execute {
+            val result = kairoAI.pollRemoteTasks()
+            if (result is ApiResult.Success) {
+                for (task in result.value.take(ExecutionLimits.MAX_REMOTE_TASKS_PER_POLL)) {
+                    handleRemoteTask(task)
+                }
+            }
+        }
+    }
+
+    private fun handleRemoteTask(task: RemoteTaskInfo) {
+        if (remotePreferences.wasExecuted(task.taskId)) return
+        val gate = RemoteTaskGate(true, remotePreferences.authorizedTools())
+        val remote = RemoteTask(
+            taskId = task.taskId,
+            fromDeviceId = task.fromDeviceId,
+            fromDeviceName = task.fromDeviceName,
+            tool = task.tool,
+            arguments = task.arguments,
+            createdAt = task.createdAt,
+            expiresAt = task.expiresAt
+        )
+        val problem = gate.check(remote, System.currentTimeMillis())
+        var success = false
+        var message = problem.orEmpty()
+        if (problem == null) {
+            val intent = ToolCatalog.toIntent(ToolCall(task.tool, task.arguments))
+            if (intent == null || intent.action !in ToolCatalog.remoteAllowed) {
+                message = "ferramenta remota nao suportada"
+            } else {
+                val execution = engine.execute(intent, operationId = "remote:" + task.taskId)
+                success = execution.success
+                message = execution.message
+            }
+        }
+        if (!remotePreferences.markExecuted(task.taskId)) return
+        runCatching {
+            kairoAI.reportRemoteResult(task.taskId, if (success) "completed" else "failed", message)
+        }
+        operationLog.record(
+            "remote",
+            task.tool,
+            if (success) "OK" else "ERRO",
+            "de ${task.fromDeviceName}: $message"
+        )
+    }
+
     // ---------- network and health ----------
 
     private fun onNetworkChanged(online: Boolean) {
@@ -973,6 +1516,7 @@ class MainActivity : AppCompatActivity() {
             if (kairoAI.isConfigured()) {
                 refreshApiHealth()
                 retryPendingIfPossible()
+                pollRemoteTasksIfAllowed()
             }
         } else {
             if (kairoAI.isConfigured()) {
@@ -1057,9 +1601,17 @@ class MainActivity : AppCompatActivity() {
         awaitingSims = emptyList()
         pendingContactAction = null
         pendingPhoneAction = null
+        pendingCalendarAction = null
         pendingCallRequest = null
         pendingCallPermission = null
         actionJustFinished = false
+        if (planAuthArmed) {
+            planAuthArmed = false
+            planRunner.failAuthorization("sessao terminada")
+        }
+        dialogueStore.save(dialogue)
+        KairoRuntime.voiceSessionActive = false
+        KairoRuntime.taskDescription = ""
         KairoVoiceService.stop(this)
         voice.endSession(message)
         conversation.reset()
@@ -1068,6 +1620,7 @@ class MainActivity : AppCompatActivity() {
     private fun startVoiceSession() {
         pendingStartSession = false
         KairoVoiceService.start(this)
+        KairoRuntime.voiceSessionActive = true
         conversation.transition(ConversationState.LISTENING)
         voice.startSession { text -> handleUserInput(text) }
     }
@@ -1097,7 +1650,9 @@ class MainActivity : AppCompatActivity() {
     private fun onVoiceState(state: String) {
         runOnUiThread {
             status.text = state
+            KairoRuntime.listeningState = state
             if (state.startsWith("Sessao terminada")) {
+                KairoRuntime.voiceSessionActive = false
                 KairoVoiceService.stop(this)
             }
             val active = if (::voice.isInitialized) voice.isSessionActive else false
@@ -1213,6 +1768,15 @@ class MainActivity : AppCompatActivity() {
                 if (call == null) return
                 if (granted) prepareCallAction(call)
                 else prepareDialFallback(call)
+            }
+            REQ_READ_CALENDAR -> {
+                val action = pendingCalendarAction
+                pendingCalendarAction = null
+                if (granted && action != null) {
+                    executeAndRespond(action)
+                } else if (!granted) {
+                    respond("Permissao de calendario negada. Nao posso ler os compromissos.")
+                }
             }
         }
     }
@@ -1332,6 +1896,7 @@ class MainActivity : AppCompatActivity() {
                     else -> sims.getOrNull(checked - 2)?.subscriptionId
                 }
                 dispatcher.simPreferences.savePreferredSubscriptionId(value)
+                memory.setPreferredSim(value)
                 status.text = "Preferencia de SIM guardada."
                 dialog.dismiss()
             }
@@ -1423,6 +1988,7 @@ class MainActivity : AppCompatActivity() {
         private const val REQ_POST_NOTIFICATIONS = 1003
         private const val REQ_PHONE_STATE = 1004
         private const val REQ_CALL_PHONE = 1005
+        private const val REQ_READ_CALENDAR = 1006
         private const val MAX_HISTORY_LINES = 80
         private const val MAX_PERSISTED_MESSAGES = 12
         private const val SLOW_PROGRESS_MS = 2500L

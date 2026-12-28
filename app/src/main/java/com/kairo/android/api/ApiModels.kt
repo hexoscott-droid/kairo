@@ -41,7 +41,9 @@ data class ChatReply(
     val reply: String,
     val model: String,
     val conversationId: String,
-    val done: Boolean = true
+    val done: Boolean = true,
+    val requestId: String = "",
+    val structured: Boolean = true
 )
 
 data class IntentResult(
@@ -53,7 +55,10 @@ data class IntentResult(
     val query: String,
     val requiresConfirmation: Boolean,
     val confidence: Double,
-    val model: String
+    val model: String,
+    /** Structured tool chosen by the AI (validated again on Android). */
+    val toolName: String = "",
+    val toolArguments: Map<String, String> = emptyMap()
 )
 
 data class DeviceStatus(
@@ -84,5 +89,44 @@ data class PairingInfo(
     val createdAt: Long,
     val approvedAt: Long,
     val revokedAt: Long,
-    val codeExpiresAt: Long
+    val codeExpiresAt: Long,
+    val online: Boolean = false
+)
+
+data class RemoteTaskInfo(
+    val taskId: String,
+    val fromDeviceId: String,
+    val fromDeviceName: String,
+    val tool: String,
+    val arguments: Map<String, String>,
+    val createdAt: Long,
+    val expiresAt: Long
+)
+
+data class RemoteSendResult(
+    val taskId: String,
+    val status: String,
+    val targetOnline: Boolean,
+    val expiresAt: Long,
+    val duplicate: Boolean
+)
+
+data class RemoteHistoryItem(
+    val taskId: String,
+    val direction: String,
+    val fromDeviceName: String,
+    val toDeviceName: String,
+    val tool: String,
+    val status: String,
+    val resultMessage: String,
+    val createdAt: Long,
+    val completedAt: Long,
+    val targetOnline: Boolean
+)
+
+data class ToolSelection(
+    val name: String,
+    val arguments: Map<String, String>,
+    val model: String,
+    val requestId: String
 )

@@ -8,6 +8,7 @@ import android.os.Build
 import android.provider.Settings
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
+import com.kairo.android.control.routines.RoutineAppTrigger
 
 /**
  * Reads only what is present in the real accessibility tree. Nodes are never
@@ -68,6 +69,8 @@ class KairoAccessibilityService : AccessibilityService() {
                 )
                 return
             }
+            // Authorized routines triggered by opening a specific app.
+            RoutineAppTrigger.onAppOpened(applicationContext, pkg)
             val appLabel = try {
                 val info = packageManager.getApplicationInfo(pkg, 0)
                 packageManager.getApplicationLabel(info).toString()
