@@ -74,7 +74,8 @@ class MainActivity : AppCompatActivity() {
             context = this,
             onStateChange = { s -> runOnUiThread { status.text = s } },
             onTranscript = { t -> runOnUiThread { input.setText(t) } },
-            onReply = { r -> runOnUiThread { output.text = r } }
+            onReply = { r -> runOnUiThread { output.text = r } },
+            commandParser = { t -> voiceCommand(t) }
         )
         voice.init()
 
@@ -103,6 +104,14 @@ class MainActivity : AppCompatActivity() {
     override fun onResume() {
         super.onResume()
         if (::serverStatus.isInitialized) serverStatus.text = serverStatusText()
+    }
+
+    /** Comandos de controlo da voz (velocidade, repetir, sair), reconhecidos pelo cerebro Python. */
+    private fun voiceCommand(text: String): String = try {
+        Python.getInstance().getModule("kairo_brain.voice_control")
+            .callAttr("parse", text).toString()
+    } catch (e: Exception) {
+        "NONE"
     }
 
     /** Estado real: so "ligado" depois de uma verificacao bem-sucedida. */

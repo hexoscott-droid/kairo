@@ -58,6 +58,11 @@ class TextToSpeechManager(private val context: Context) {
         tts?.stop()
     }
 
+    /** Velocidade da fala (1.0 = normal). Aplica-se ao proximo trecho falado. */
+    fun setRate(rate: Float) {
+        tts?.setSpeechRate(rate)
+    }
+
     fun destroy() {
         tts?.stop()
         tts?.shutdown()
