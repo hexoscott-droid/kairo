@@ -72,7 +72,7 @@ class KairoAI(context: Context) {
      * FASE 1 API. The secret is never stored in clear text.
      */
     fun pair(baseUrl: String, secret: String): ApiResult<ServerHealth> {
-        val url = baseUrl.trim().trimEnd('/')
+        val url = KairoApiClient.normalizeBaseUrl(baseUrl)
         if (!KairoApiClient.isSecureBaseUrl(url)) {
             return ApiResult.Failure("INSECURE_URL", "Use uma URL HTTPS valida.")
         }
@@ -251,15 +251,16 @@ class KairoAI(context: Context) {
             val reply = if (settings.mode() == ApiMode.SIMPLE) {
                 val messages = ArrayList<ChatMessage>()
                 messages.addAll(snapshot)
-                if (!screenContext.isNullOrBlank()) {
-                    messages.add(
-                        ChatMessage(
-                            "system",
-                            SCREEN_CONTEXT_PROMPT + "\n" + screenContext.trim().take(MAX_SCREEN_CONTEXT)
-                        )
-                    )
+                // The Node API contract uses only user/assistant roles. Screen
+                // context is added to the user message, never as a new role.
+                val userText = if (screenContext.isNullOrBlank()) {
+                    message
+                } else {
+                    SCREEN_CONTEXT_PROMPT + "\n" +
+                        screenContext.trim().take(MAX_SCREEN_CONTEXT) +
+                        "\n\n" + message
                 }
-                messages.add(ChatMessage("user", message))
+                messages.add(ChatMessage("user", userText))
                 api.simpleChat(messages, requestId)
             } else {
                 api.chat(

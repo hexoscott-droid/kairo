@@ -48,10 +48,22 @@ class KairoApiClientHttpTest {
     @Volatile
     private var healthContentType: String = "application/json; charset=utf-8"
 
+    @Volatile
+    private var notFoundResponse: String = """{"error":"nao encontrado"}"""
+
+    @Volatile
+    private var notFoundContentType: String = "application/json; charset=utf-8"
+
+    @Volatile
+    private var unauthorizedResponse: String = """{"error":"Token invalido"}"""
+
     @Before
     fun setUp() {
         healthResponse = """{"status":"ok","model":"gemma3:4b"}"""
         healthContentType = "application/json; charset=utf-8"
+        notFoundResponse = """{"error":"nao encontrado"}"""
+        notFoundContentType = "application/json; charset=utf-8"
+        unauthorizedResponse = """{"error":"Token invalido"}"""
         serverSocket = TEST_SSL.serverSocketFactory.createServerSocket(
             0, 50, InetAddress.getByName("127.0.0.1")
         ) as SSLServerSocket
@@ -113,7 +125,7 @@ class KairoApiClientHttpTest {
         val (status, response) = when {
             method == "GET" && path == "/health" -> Pair(200, healthResponse)
             method == "POST" && path == "/api/chat" -> handleChat(headers, body)
-            else -> Pair(404, JSONObject().put("error", "nao encontrado").toString())
+            else -> Pair(404, notFoundResponse)
         }
         val raw = response.toByteArray(Charsets.UTF_8)
         val reason = when (status) {
@@ -122,10 +134,10 @@ class KairoApiClientHttpTest {
             404 -> "Not Found"
             else -> "Error"
         }
-        val contentType = if (path == "/health") {
-            healthContentType
-        } else {
-            "application/json; charset=utf-8"
+        val contentType = when {
+            status == 404 -> notFoundContentType
+            path == "/health" -> healthContentType
+            else -> "application/json; charset=utf-8"
         }
         val header = "HTTP/1.1 $status $reason\r\n" +
             "Content-Type: $contentType\r\n" +
@@ -145,7 +157,7 @@ class KairoApiClientHttpTest {
         lastContentType = headers["content-type"]
         lastBody = body
         if (lastAuth != "Bearer token-de-teste") {
-            return Pair(401, JSONObject().put("error", "Token invalido").toString())
+            return Pair(401, unauthorizedResponse)
         }
         val messages = JSONObject(body).optJSONArray("messages")
         val lastMessage = if (messages != null && messages.length() > 0) {
@@ -299,7 +311,113 @@ class KairoApiClientHttpTest {
         }
         assertNotNull(error)
         assertEquals(401, error!!.httpStatus)
+        assertEquals("UNAUTHORIZED", error.code)
         assertEquals("Token invalido", error.message)
+    }
+
+    @Test
+    fun nodeStyle401StringErrorIsMappedToUnauthorized() {
+        unauthorizedResponse = """{"error":"Nao autorizado."}"""
+        val client = KairoApiClient(
+            baseUrl = baseUrl,
+            mode = ApiMode.SIMPLE,
+            tokenProvider = { "token-errado" }
+        )
+        val error = try {
+            client.simpleChat(listOf(ChatMessage("user", "ola")))
+            null
+        } catch (e: KairoApiException) {
+            e
+        }
+        assertNotNull(error)
+        assertEquals(401, error!!.httpStatus)
+        assertEquals("UNAUTHORIZED", error.code)
+        assertEquals("Nao autorizado.", error.message)
+    }
+
+    @Test
+    fun nodeHealthWithServiceFieldIsDetectedAsSimple() {
+        healthResponse = """{"status":"ok","service":"kairo-api","model":"gemma3:4b"}"""
+        val client = KairoApiClient(
+            baseUrl = baseUrl,
+            mode = ApiMode.SIMPLE,
+            tokenProvider = { "token-de-teste" }
+        )
+        assertEquals(ApiMode.SIMPLE, client.detectMode())
+        val health = client.health()
+        assertTrue(health.aiAvailable)
+        assertEquals(ApiMode.SIMPLE, health.mode)
+        assertEquals("gemma3:4b", health.model)
+    }
+
+    @Test
+    fun v1HealthWithOllamaProbeStaysV1() {
+        healthResponse = """{"ok":true,"status":"ok","service":"kairo-api","version":"1.0","ollama":{"reachable":true,"model":"gemma3:4b","model_available":true}}"""
+        val client = KairoApiClient(
+            baseUrl = baseUrl,
+            mode = ApiMode.SIMPLE,
+            tokenProvider = { null }
+        )
+        assertEquals(ApiMode.V1, client.detectMode())
+    }
+
+    @Test
+    fun html404OnWrongPrefixReportsRouteError() {
+        notFoundResponse =
+            "<!DOCTYPE html><html><body><pre>Cannot GET /api/v1/health</pre></body></html>"
+        notFoundContentType = "text/html; charset=utf-8"
+        val client = KairoApiClient(
+            baseUrl = baseUrl,
+            mode = ApiMode.V1,
+            tokenProvider = { "token-de-teste" }
+        )
+        val error = try {
+            client.health()
+            null
+        } catch (e: KairoApiException) {
+            e
+        }
+        assertNotNull(error)
+        assertEquals("ROUTE_NOT_FOUND", error!!.code)
+        assertEquals(404, error.httpStatus)
+        assertTrue(error.message!!.contains("GET /api/v1/health"))
+        assertTrue(error.message!!.contains("HTTP 404"))
+        assertFalse(error.message!!.contains("<"))
+    }
+
+    @Test
+    fun pastedEndpointInBaseUrlDoesNotDuplicatePaths() {
+        val client = KairoApiClient(
+            baseUrl = "$baseUrl/health/",
+            mode = ApiMode.SIMPLE,
+            tokenProvider = { "token-de-teste" }
+        )
+        assertEquals(ApiMode.SIMPLE, client.detectMode())
+        val reply = client.simpleChat(listOf(ChatMessage("user", "Ola")), requestId = "normalizado")
+        assertEquals("Resposta a: Ola", reply.reply)
+    }
+
+    @Test
+    fun chatBodyUsesOnlyUserAndAssistantRoles() {
+        val client = KairoApiClient(
+            baseUrl = baseUrl,
+            mode = ApiMode.SIMPLE,
+            tokenProvider = { "token-de-teste" }
+        )
+        client.simpleChat(
+            listOf(
+                ChatMessage("user", "Ola"),
+                ChatMessage("assistant", "Ola, Senhor."),
+                ChatMessage("user", "Tudo bem?")
+            ),
+            requestId = "contrato"
+        )
+        val sent = JSONObject(lastBody ?: "{}").getJSONArray("messages")
+        assertEquals(3, sent.length())
+        for (i in 0 until sent.length()) {
+            val role = sent.getJSONObject(i).getString("role")
+            assertTrue(role == "user" || role == "assistant")
+        }
     }
 
     @Test

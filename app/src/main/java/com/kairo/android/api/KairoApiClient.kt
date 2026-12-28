@@ -31,7 +31,7 @@ class KairoApiClient(
     private val readTimeoutMs: Int = 90_000,
     private val maxIdempotentRetries: Int = 1
 ) {
-    private val baseUrl: String = baseUrl.trim().trimEnd('/')
+    private val baseUrl: String = normalizeBaseUrl(baseUrl)
 
     @Volatile
     private var cancelled = false
@@ -46,8 +46,40 @@ class KairoApiClient(
     }
 
     companion object {
+        private val ENDPOINT_SUFFIXES = listOf(
+            "/api/v1/auth/register",
+            "/api/v1/auth/validate",
+            "/api/v1/assistant/chat",
+            "/api/v1/assistant/intent",
+            "/api/v1/device/status",
+            "/api/v1/health",
+            "/api/v1",
+            "/api/chat",
+            "/health"
+        )
+
+        /**
+         * Clean the base URL the user typed. Spaces and trailing slashes are
+         * removed. If an endpoint path was pasted (for example /health,
+         * /api/chat or /api/v1/health), it is stripped so the client does not
+         * build a duplicated path like /health/health.
+         */
+        fun normalizeBaseUrl(value: String): String {
+            var text = value.trim().trimEnd('/')
+            for (suffix in ENDPOINT_SUFFIXES) {
+                if (text.endsWith(suffix, ignoreCase = true)) {
+                    val candidate = text.substring(0, text.length - suffix.length).trimEnd('/')
+                    if (isSecureBaseUrl(candidate)) {
+                        text = candidate
+                        break
+                    }
+                }
+            }
+            return text
+        }
+
         fun isSecureBaseUrl(value: String): Boolean {
-            val text = value.trim().lowercase()
+            val text = value.trim().trimEnd('/').lowercase()
             if (!text.startsWith("https://")) return false
             val rest = text.removePrefix("https://")
             return rest.isNotBlank() && !rest.startsWith("/")
@@ -246,7 +278,9 @@ class KairoApiClient(
     }
 
     private fun isV1Health(json: JSONObject): Boolean {
-        if (json.optString("service", "") == "kairo-api") return true
+        // Both APIs return service "kairo-api". Only the FASE 1 API exposes the
+        // Ollama probe object with reachable/model_available; the Node API
+        // returns {"status","service","model"} and must stay SIMPLE.
         val ollama = json.optJSONObject("ollama") ?: return false
         return ollama.has("reachable") || ollama.has("model_available")
     }
@@ -404,8 +438,14 @@ class KairoApiClient(
             val raw = stream?.bufferedReader(Charsets.UTF_8)?.use { it.readText() } ?: ""
             val rawTrim = raw.trim()
             val parsed = try {
+                if (status == 404 && contentType.contains("html")) {
+                    throw routeNotFound(method, path, status)
+                }
                 if (rawTrim.isEmpty()) JSONObject() else JSONObject(rawTrim)
+            } catch (e: KairoApiException) {
+                throw e
             } catch (e: Exception) {
+                if (status == 404) throw routeNotFound(method, path, status)
                 if (status in 200..299 && allowPlainText && isPlainTextHealth(rawTrim, contentType)) {
                     JSONObject()
                         .put("status", rawTrim.ifBlank { "ok" })
@@ -430,7 +470,11 @@ class KairoApiClient(
             val errorObject = errorValue as? JSONObject
             val errorText = (errorValue as? String)?.trim().orEmpty()
             val code = errorObject?.optString("code", "")?.takeIf { it.isNotBlank() }
-                ?: "HTTP_$status"
+                ?: when (status) {
+                    401 -> "UNAUTHORIZED"
+                    404 -> "ROUTE_NOT_FOUND"
+                    else -> "HTTP_$status"
+                }
             val serverMessage = errorObject?.optString("message", "")?.trim().orEmpty()
             val plainMessage = (parsed.opt("message") as? String)?.trim().orEmpty()
             val message = serverMessage.ifBlank { errorText }.ifBlank { plainMessage }
@@ -457,6 +501,15 @@ class KairoApiClient(
         if (raw.length > 64) return false
         if (contentType.contains("html") || contentType.contains("xml")) return false
         return raw.none { it == '<' || it == '{' || it == '[' }
+    }
+
+    private fun routeNotFound(method: String, path: String, status: Int): KairoApiException {
+        return KairoApiException(
+            "ROUTE_NOT_FOUND",
+            "Rota nao encontrada na VPS: $method $path (HTTP $status). " +
+                "Verifique o endereco base da API, sem caminhos como /api/v1.",
+            status
+        )
     }
 
     private fun invalidResponseMessage(status: Int, contentType: String, raw: String): String {
