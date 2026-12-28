@@ -82,3 +82,8 @@ Problemas de qualidade encontrados:
 - **Respostas longas:** vários parágrafos com sugestões. Correção: o cliente limita a resposta a duas frases e 400 caracteres. Não é possível alterar o prompt do servidor sem autorização.
 - **Limitação:** quando a primeira frase é só uma saudação ("Olá! Claro."), o corte deixa pouca informação.
 - **Pendente:** o servidor ainda usa `num_predict 350` e não tem `trust proxy`.
+
+## Decisão (2026-12-28)
+
+- O modelo Gemma 3 4B não trata de horas. A hora certa do KAIRO vem sempre do telemóvel ("que horas são" é local). Frases da VPS com uma hora são removidas antes de serem lidas (`shorten_for_speech`). Não se insiste em corrigir o modelo nesse ponto.
+- Restantes limitações do modelo (factos atuais, notícias) não se resolvem com o modelo: dependem de pesquisa externa, ainda por fazer.
