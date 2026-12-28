@@ -28,7 +28,7 @@ done
 mkdir -p "$OUT"
 chmod 700 "$OUT"
 
-PASS="$(openssl rand -base64 30 | tr -dc 'A-Za-z0-9' | head -c 28)"
+PASS="$(openssl rand -hex 16)"   # 32 caracteres hexadecimais, sem pipes (seguro com pipefail)
 
 keytool -genkeypair -keystore "$JKS" -storetype PKCS12 \
   -alias kairo -keyalg RSA -keysize 2048 -validity 10000 \
