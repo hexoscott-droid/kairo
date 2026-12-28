@@ -35,7 +35,10 @@ class AppRegistry(private val context: Context) {
         // 2. Alias match
         for ((pkg, aliases) in appAliases) {
             for (alias in aliases) {
-                if (alias == norm || alias.contains(norm) || norm.contains(alias)) {
+                // correspondencia exata, ou parcial apenas para aliases com 4+ letras
+                // (evita que "config" case com "ig" e abra o Instagram)
+                val partial = alias.length >= 4 && (alias.contains(norm) || norm.contains(alias))
+                if (alias == norm || partial) {
                     if (isLaunchable(pkg)) {
                         Log.d("KAIRO-CTRL", "Alias: '$norm' -> $pkg (via '$alias')")
                         return pkg
@@ -60,7 +63,8 @@ class AppRegistry(private val context: Context) {
         val norm = target.lowercase().trim()
         for (info in activities) {
             val label = info.loadLabel(pm).toString().lowercase()
-            if (label.contains(norm) || norm.contains(label)) {
+            val words = label.split(" ", "-", "_")
+            if (label == norm || words.contains(norm)) {
                 Log.d("KAIRO-CTRL", "Label: '$norm' -> ${info.activityInfo.packageName}")
                 return info.activityInfo.packageName
             }
