@@ -153,7 +153,8 @@ def _ref_action(verb, target, raw):
 
 
 def classify(text, context=None):
-    t = text.strip().lower()
+    # sem acentos e sem pontuacao: o reconhecimento de voz devolve "são", "estás", "?"...
+    t = norm(text)
     if not t:
         return Classified(AMBIGUA, 0.20, text)
 

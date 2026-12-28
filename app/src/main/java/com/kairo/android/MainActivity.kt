@@ -13,7 +13,11 @@ import com.chaquo.python.android.AndroidPlatform
 import com.kairo.android.control.ActionDispatcher
 import com.kairo.android.control.actions.DeviceSnapshot
 import com.kairo.android.control.permissions.PermissionGuard
+import com.kairo.android.memory.EncryptedMemoryBridge
 import com.kairo.android.voice.VoiceController
+import android.content.Intent
+import android.util.Base64
+import android.util.Log
 import org.json.JSONObject
 
 data class BrainResult(
@@ -33,6 +37,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var voice: VoiceController
     private lateinit var dispatcher: ActionDispatcher
     private lateinit var guard: PermissionGuard
+    private lateinit var memory: EncryptedMemoryBridge
 
     private val REQ_PERMISSIONS = 1001
 
@@ -51,6 +56,7 @@ class MainActivity : AppCompatActivity() {
 
         dispatcher = ActionDispatcher(this)
         guard = PermissionGuard(this)
+        memory = EncryptedMemoryBridge(this)
 
         voice = VoiceController(
             context = this,
@@ -79,6 +85,43 @@ class MainActivity : AppCompatActivity() {
         }
 
         requestMissingPermissions()
+        handleDebugIntent(intent)
+    }
+
+    override fun onNewIntent(intent: Intent?) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        handleDebugIntent(intent)
+    }
+
+    /**
+     * Modo de teste por ADB (apenas builds DEBUG). Exemplo:
+     *   adb shell am start -n com.kairo.android/.MainActivity --es kairo_debug_b64 <base64> --es kairo_debug_id T01
+     * O resultado sai no logcat com a etiqueta KAIRO-TEST. Uma builds de release ignora isto.
+     */
+    private fun handleDebugIntent(i: Intent?) {
+        if (!BuildConfig.DEBUG || i == null) return
+        val b64 = i.getStringExtra("kairo_debug_b64") ?: return
+        val id = i.getStringExtra("kairo_debug_id") ?: "-"
+        val text = try {
+            String(Base64.decode(b64, Base64.DEFAULT), Charsets.UTF_8)
+        } catch (e: IllegalArgumentException) {
+            Log.i("KAIRO-TEST", "id=$id kind=ERROR action= text=base64 invalido")
+            return
+        }
+        i.removeExtra("kairo_debug_b64")   // nao repetir se a Activity for recriada
+        Thread {
+            val result = callBrain(text)
+            val (kind, reply) = executeAndGetReply(result)
+            Log.i(
+                "KAIRO-TEST",
+                "id=$id kind=$kind action=${result.action} text=${reply.replace("\n", " ")}"
+            )
+            runOnUiThread {
+                input.setText(text)
+                output.text = "[$kind] $reply"
+            }
+        }.start()
     }
 
     private fun requestMissingPermissions() {
@@ -137,7 +180,7 @@ class MainActivity : AppCompatActivity() {
             val pipeline = py.getModule("kairo_brain.pipeline")
             val snapshot = DeviceSnapshot.build(this).toString()
             val result = pipeline.callAttr(
-                "handle_for_android", text, this.filesDir.absolutePath, snapshot
+                "handle_for_android", text, this.filesDir.absolutePath, snapshot, memory
             )
             BrainResult(
                 kind = result.callAttr("get", "kind")?.toString() ?: "?",

@@ -77,12 +77,14 @@ def update_device(payload) -> bool:
     return True
 
 
-def handle_for_android(text: str, files_dir=None, device_json=None) -> dict:
+def handle_for_android(text: str, files_dir=None, device_json=None, memory_store=None) -> dict:
     global _PIPELINE
     if _PIPELINE is None:
         _PIPELINE = Pipeline()
-    if files_dir:
-        MEM.initialize(files_dir)
+    if memory_store is not None:
+        MEM.initialize(memory_store)   # store cifrada fornecida pelo Android
+    elif files_dir:
+        MEM.initialize(files_dir)      # fallback sem cifra (desktop/testes)
     if device_json:
         DEV.update(device_json)
     out = _PIPELINE.handle(text)
