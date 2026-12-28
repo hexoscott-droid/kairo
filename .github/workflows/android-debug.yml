@@ -48,6 +48,11 @@ jobs:
       - name: Build debug APK
         run: ./gradlew --no-daemon assembleDebug
 
+      - name: Show APK version and signer
+        run: |
+          APKSIGNER="${ANDROID_HOME:-/usr/local/lib/android/sdk}/build-tools/34.0.0/apksigner"
+          "$APKSIGNER" verify --print-certs app/build/outputs/apk/debug/app-debug.apk
+
       - name: Upload APK
         uses: actions/upload-artifact@v4
         with:
