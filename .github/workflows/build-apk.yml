@@ -37,16 +37,25 @@ jobs:
           java-version: 17
 
       # Instala o Android SDK (cmdline-tools) e aceita as licenças.
-      - name: Set up Android SDK
-        uses: android-actions/setup-android@v3
-
-      - name: Set up Gradle cache
-        uses: gradle/actions/setup-gradle@v4
-
+      # Os runners ubuntu-latest ja trazem o Android SDK (ANDROID_HOME) e o sdkmanager.
+      # So instalamos as plataformas de que o projeto precisa (compileSdk 34).
       - name: Install Android SDK packages
         run: |
-          sdkmanager --install "platform-tools" "platforms;android-34" "build-tools;34.0.0"
-          yes | sdkmanager --licenses
+          SDKM="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          if [ ! -x "$SDKM" ]; then SDKM="$(command -v sdkmanager)"; fi
+          echo "sdkmanager: $SDKM"
+          yes | "$SDKM" --licenses > /dev/null || true
+          "$SDKM" --install "platforms;android-34" "build-tools;34.0.0" "platform-tools"
+
+      # Cache do Gradle: builds seguintes ficam bem mais rapidas.
+      - name: Cache Gradle
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: gradle-${{ runner.os }}-${{ hashFiles('**/*.gradle*', '**/gradle-wrapper.properties') }}
+          restore-keys: gradle-${{ runner.os }}-
 
       # Testes automatizados do cerebro Python (sem dependencias externas).
       - name: Run Python brain tests
