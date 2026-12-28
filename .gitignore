@@ -17,3 +17,8 @@ __pycache__/
 # Ficheiros de sistema
 .DS_Store
 Thumbs.db
+
+# Chaves de assinatura (nunca versionar)
+*.jks
+*.keystore
+kairo-signing/

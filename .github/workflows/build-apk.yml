@@ -65,12 +65,42 @@ jobs:
         run: chmod +x gradlew
 
       # Chaquopy já traz as bibliotecas nativas pré-compiladas -> NÃO é preciso instalar o NDK.
+      # Chave de assinatura estavel: sem ela, cada build muda de assinatura e o Android
+      # obriga a desinstalar (perdendo dados). Ver tools/create_signing_key.sh.
+      - name: Preparar chave de assinatura
+        env:
+          KEYSTORE_B64: ${{ secrets.KAIRO_KEYSTORE_B64 }}
+        run: |
+          if [ -z "$KEYSTORE_B64" ]; then
+            echo "::warning::Segredo KAIRO_KEYSTORE_B64 em falta: APK assinado com chave temporaria. Atualizacoes vao exigir desinstalar a app."
+            echo "⚠️ Sem chave de assinatura estavel: as atualizacoes vao exigir desinstalar a app." >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          echo "$KEYSTORE_B64" | base64 -d > "$RUNNER_TEMP/kairo-signing.jks"
+          echo "KAIRO_KEYSTORE_PATH=$RUNNER_TEMP/kairo-signing.jks" >> "$GITHUB_ENV"
+
       # Endereco do servidor VPS de noticias: defina a variavel KAIRO_NEWS_BASE_URL
       # em Settings > Secrets and variables > Actions > Variables (opcional).
       - name: Build debug APK
         env:
           KAIRO_NEWS_BASE_URL: ${{ vars.KAIRO_NEWS_BASE_URL }}
+          KAIRO_KEYSTORE_PASSWORD: ${{ secrets.KAIRO_KEYSTORE_PASSWORD }}
+          KAIRO_KEY_ALIAS: ${{ secrets.KAIRO_KEY_ALIAS }}
+          KAIRO_KEY_PASSWORD: ${{ secrets.KAIRO_KEY_PASSWORD }}
         run: ./gradlew assembleDebug --no-daemon -PKAIRO_NEWS_BASE_URL="$KAIRO_NEWS_BASE_URL"
+
+      # Mostra o certificado do APK: deve ser o mesmo em todas as builds.
+      - name: Verificar assinatura do APK
+        run: |
+          APKSIGNER="$(ls -d "$ANDROID_HOME"/build-tools/*/apksigner | sort -V | tail -1)"
+          "$APKSIGNER" verify --print-certs app/build/outputs/apk/debug/app-debug.apk > /tmp/signer.txt
+          cat /tmp/signer.txt
+          {
+            echo "### Assinatura do APK"
+            echo '```'
+            grep -E "Signer #1|SHA-256" /tmp/signer.txt
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Upload APK artifact
         uses: actions/upload-artifact@v4
