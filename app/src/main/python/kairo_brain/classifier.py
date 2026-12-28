@@ -15,6 +15,10 @@ import re
 from dataclasses import dataclass
 from typing import Optional
 
+from .messaging import is_send_request, parse_message_request
+from .notifications import app_key_from_text
+from .text import norm
+
 THRESHOLD_DIRECT = 0.90
 THRESHOLD_EXECUTE = 0.70
 THRESHOLD_REFUSE = 0.40
@@ -30,6 +34,13 @@ AMBIGUA = "AMBIGUA"
 FORA_DE_ESCOPO = "FORA_DE_ESCOPO"
 CONFIRMACAO_SIM = "CONFIRMACAO_SIM"
 CONFIRMACAO_NAO = "CONFIRMACAO_NAO"
+NOTICIAS = "NOTICIAS"
+LER_NOTIFICACOES = "LER_NOTIFICACOES"
+ENVIAR_MENSAGEM = "ENVIAR_MENSAGEM"
+
+# Intencoes que iniciam um pedido novo (quebram uma pergunta pendente).
+COMMAND_INTENTS = frozenset({COMANDO_ANDROID, NOTICIAS, LER_NOTIFICACOES, ENVIAR_MENSAGEM,
+                             PESQUISA, MEMORIA_ESCRITA, MEMORIA_LEITURA, MEMORIA_ESQUECE})
 
 
 @dataclass(frozen=True)
@@ -70,6 +81,19 @@ _READ_MEM_RES = [
     re.compile(r"^lembras[- ]te\s+(?:de|do|da|sobre|acerca\s+de)\s+(.+)$"),
 ]
 _INTERROGATIVE = re.compile(r"^(?:do|o|a|os|as)\s+que\b")
+
+
+_NOTIF_RE = re.compile(r"\bnotificac\w*")
+_NEWS_RE = re.compile(r"\bnoticias?\b")
+
+
+def _news_topic(text):
+    """Tema das noticias, se o pedido o indicar ('sobre X'). 'de hoje' nao e tema."""
+    m = re.search(r"\bsobre\s+(.+)$", text.strip(), re.I)
+    if not m:
+        return None
+    topic = m.group(1).strip(" ?!.")
+    return topic or None
 
 
 def _lev(a, b):
@@ -133,7 +157,7 @@ def classify(text, context=None):
     if not t:
         return Classified(AMBIGUA, 0.20, text)
 
-    # 0. Confirmations
+    # 0. Confirmacoes simples (respostas a perguntas pendentes sao resolvidas no pipeline)
     if t in ("sim", "yes", "confirma", "confirmo", "ok", "vai", "forca"):
         return Classified(CONFIRMACAO_SIM, 0.90, text)
     if t in ("nao", "no", "cancela", "cancelar", "para", "stop"):
@@ -159,6 +183,15 @@ def classify(text, context=None):
         return Classified(COMANDO_ANDROID, 0.95, text, {"action": "GET_TIME", "target": ""})
     if _DATE_RE.search(t):
         return Classified(COMANDO_ANDROID, 0.95, text, {"action": "GET_DATE", "target": ""})
+
+    # 2b. Mensagens, notificacoes e noticias (antes dos comandos genericos)
+    if is_send_request(text):
+        return Classified(ENVIAR_MENSAGEM, 0.95, text, parse_message_request(text))
+    if _NOTIF_RE.search(norm(text)):
+        app = app_key_from_text(text)
+        return Classified(LER_NOTIFICACOES, 0.95, text, {"app": app or None})
+    if _NEWS_RE.search(norm(text)):
+        return Classified(NOTICIAS, 0.95, text, {"topic": _news_topic(text)})
 
     # 3. Commands
     target = _try_verbs(t, ABRIR_FRASES, ABRIR_VERBOS)

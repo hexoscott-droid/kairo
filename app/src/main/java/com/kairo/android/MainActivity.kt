@@ -8,17 +8,19 @@ import android.widget.EditText
 import android.widget.TextView
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.app.ActivityCompat
-import androidx.core.content.ContextCompat
 import com.chaquo.python.Python
 import com.chaquo.python.android.AndroidPlatform
 import com.kairo.android.control.ActionDispatcher
+import com.kairo.android.control.actions.DeviceSnapshot
+import com.kairo.android.control.permissions.PermissionGuard
 import com.kairo.android.voice.VoiceController
+import org.json.JSONObject
 
 data class BrainResult(
     val kind: String,
     val text: String,
     val action: String,
-    val target: String
+    val params: String
 )
 
 class MainActivity : AppCompatActivity() {
@@ -30,8 +32,9 @@ class MainActivity : AppCompatActivity() {
     private lateinit var micButton: Button
     private lateinit var voice: VoiceController
     private lateinit var dispatcher: ActionDispatcher
+    private lateinit var guard: PermissionGuard
 
-    private val REQ_RECORD_AUDIO = 1001
+    private val REQ_PERMISSIONS = 1001
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -47,6 +50,7 @@ class MainActivity : AppCompatActivity() {
         micButton = findViewById(R.id.micButton)
 
         dispatcher = ActionDispatcher(this)
+        guard = PermissionGuard(this)
 
         voice = VoiceController(
             context = this,
@@ -64,59 +68,52 @@ class MainActivity : AppCompatActivity() {
         }
 
         micButton.setOnClickListener {
-            if (hasAudioPermission()) {
+            if (guard.isGranted(Manifest.permission.RECORD_AUDIO)) {
                 voice.pushToTalk { text ->
                     val result = callBrain(text)
                     executeAndGetReply(result)
                 }
             } else {
-                ActivityCompat.requestPermissions(
-                    this,
-                    arrayOf(Manifest.permission.RECORD_AUDIO),
-                    REQ_RECORD_AUDIO
-                )
+                requestMissingPermissions()
             }
+        }
+
+        requestMissingPermissions()
+    }
+
+    private fun requestMissingPermissions() {
+        val missing = guard.missingRuntimePermissions()
+        if (missing.isNotEmpty()) {
+            ActivityCompat.requestPermissions(this, missing.toTypedArray(), REQ_PERMISSIONS)
         }
     }
 
+    /** Processa o texto em segundo plano (o servidor de noticias pode demorar). */
     private fun processText(text: String) {
-        val result = callBrain(text)
-        val (kind, reply) = executeAndGetReply(result)
-        output.text = "[$kind] $reply"
-        voice.speak(reply)
+        Thread {
+            val result = callBrain(text)
+            val (kind, reply) = executeAndGetReply(result)
+            runOnUiThread {
+                output.text = "[$kind] $reply"
+                voice.speak(reply)
+            }
+        }.start()
     }
 
     private fun executeAndGetReply(result: BrainResult): Pair<String, String> {
         if (result.action.isEmpty()) {
             return Pair(result.kind, result.text)
         }
-        // Query action (no target needed)
-        if (result.action.startsWith("GET_")) {
-            val exec = dispatcher.execute(result.action, "")
-            return if (exec.isSuccess) {
-                Pair("SPEAK", exec.getOrNull() ?: "sem resultado")
-            } else {
-                Pair("ERROR", exec.exceptionOrNull()?.message ?: "erro")
-            }
+        val params = try {
+            JSONObject(result.params)
+        } catch (e: Exception) {
+            JSONObject()
         }
-        // Action with target
-        if (result.target.isEmpty()) {
-            return Pair(result.kind, result.text)
-        }
-        val exec = dispatcher.execute(result.action, result.target)
-        return if (exec.isSuccess) {
-            Pair(result.kind, result.text)
-        } else {
-            Pair(
-                "ERROR",
-                "Nao consegui, Senhor: ${exec.exceptionOrNull()?.message ?: "erro"}"
-            )
-        }
-    }
-
-    private fun hasAudioPermission(): Boolean {
-        return ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) ==
-                PackageManager.PERMISSION_GRANTED
+        val exec = dispatcher.execute(result.action, params)
+        return exec.fold(
+            onSuccess = { msg -> Pair("SPEAK", msg) },
+            onFailure = { e -> Pair("ERROR", "Nao consegui, Senhor: ${e.message ?: "erro"}") }
+        )
     }
 
     override fun onRequestPermissionsResult(
@@ -125,11 +122,12 @@ class MainActivity : AppCompatActivity() {
         grantResults: IntArray
     ) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults)
-        if (requestCode == REQ_RECORD_AUDIO && grantResults.isNotEmpty() &&
-            grantResults[0] == PackageManager.PERMISSION_GRANTED) {
-            status.text = "Permissao concedida. Toca no microfone."
-        } else {
-            status.text = "Permissao de microfone necessaria."
+        if (requestCode == REQ_PERMISSIONS) {
+            val denied = permissions.indices.filter {
+                grantResults.getOrNull(it) != PackageManager.PERMISSION_GRANTED
+            }.map { permissions[it] }
+            status.text = if (denied.isEmpty()) "Permissoes concedidas."
+                          else "Sem permissao: ${denied.joinToString { it.substringAfterLast('.') }}"
         }
     }
 
@@ -137,15 +135,18 @@ class MainActivity : AppCompatActivity() {
         return try {
             val py = Python.getInstance()
             val pipeline = py.getModule("kairo_brain.pipeline")
-            val filesDir = this.filesDir.absolutePath
-            val result = pipeline.callAttr("handle_for_android", text, filesDir)
-            val kind = result.callAttr("get", "kind")?.toString() ?: "?"
-            val reply = result.callAttr("get", "text")?.toString() ?: ""
-            val action = result.callAttr("get", "action")?.toString() ?: ""
-            val target = result.callAttr("get", "target")?.toString() ?: ""
-            BrainResult(kind, reply, action, target)
+            val snapshot = DeviceSnapshot.build(this).toString()
+            val result = pipeline.callAttr(
+                "handle_for_android", text, this.filesDir.absolutePath, snapshot
+            )
+            BrainResult(
+                kind = result.callAttr("get", "kind")?.toString() ?: "?",
+                text = result.callAttr("get", "text")?.toString() ?: "",
+                action = result.callAttr("get", "action")?.toString() ?: "",
+                params = result.callAttr("get", "params")?.toString() ?: "{}"
+            )
         } catch (e: Exception) {
-            BrainResult("ERROR", "Falha: ${e.message}", "", "")
+            BrainResult("ERROR", "Falha: ${e.message}", "", "{}")
         }
     }
 

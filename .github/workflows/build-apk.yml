@@ -40,19 +40,28 @@ jobs:
       - name: Set up Android SDK
         uses: android-actions/setup-android@v3
 
+      - name: Set up Gradle cache
+        uses: gradle/actions/setup-gradle@v4
+
       - name: Install Android SDK packages
         run: |
           sdkmanager --install "platform-tools" "platforms;android-34" "build-tools;34.0.0"
           yes | sdkmanager --licenses
 
+      # Testes automatizados do cerebro Python (sem dependencias externas).
+      - name: Run Python brain tests
+        run: python -m unittest discover -s tests/python -p "test_*.py" -v
+
       - name: Grant execute permission for gradlew
         run: chmod +x gradlew
 
       # Chaquopy já traz as bibliotecas nativas pré-compiladas -> NÃO é preciso instalar o NDK.
+      # Endereco do servidor VPS de noticias: defina a variavel KAIRO_NEWS_BASE_URL
+      # em Settings > Secrets and variables > Actions > Variables (opcional).
       - name: Build debug APK
-        uses: gradle/gradle-build-action@v3
-        with:
-          arguments: assembleDebug --no-daemon
+        env:
+          KAIRO_NEWS_BASE_URL: ${{ vars.KAIRO_NEWS_BASE_URL }}
+        run: ./gradlew assembleDebug --no-daemon -PKAIRO_NEWS_BASE_URL="$KAIRO_NEWS_BASE_URL"
 
       - name: Upload APK artifact
         uses: actions/upload-artifact@v4
@@ -60,6 +69,7 @@ jobs:
           name: kairo-apk
           path: app/build/outputs/apk/debug/*.apk
           if-no-files-found: error
+          retention-days: 30
 
       # Se a build veio de uma tag "v*", cria um Release com o APK (URL estável p/ baixar no telemóvel).
       - name: Publish release

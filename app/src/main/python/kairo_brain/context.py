@@ -4,11 +4,12 @@ Version: 2.0
 
 Additions over v1.0:
 - last_target (for references like "abre-o")
-- pending_intention (placeholder for confirmation flow)
-- topic (for detecting topic changes)
+- dialog (ConversationStateMachine: tarefa pendente, leitura, noticias)
 """
 from dataclasses import dataclass, field
 from typing import List, Optional
+
+from .dialog import ConversationStateMachine
 
 MAX_TURNS = 8
 
@@ -25,8 +26,7 @@ class Context:
     session_active: bool = False
     locale: str = "pt-PT"
     last_target: Optional[str] = None
-    pending_intention: Optional[dict] = None
-    topic: Optional[str] = None
+    dialog: ConversationStateMachine = field(default_factory=ConversationStateMachine)
 
     def add(self, role: str, text: str) -> None:
         self.turns.append(Turn(role=role, text=text))
@@ -40,5 +40,4 @@ class Context:
         self.turns.clear()
         self.session_active = False
         self.last_target = None
-        self.pending_intention = None
-        self.topic = None
+        self.dialog = ConversationStateMachine()
