@@ -1,0 +1,34 @@
+# Auditoria: cliente Android ↔ VPS (integração real)
+
+Data: 2026-12-28 · Ramo: `arena/d922e12f-kairo`
+
+## Estado verificado no repositório
+
+| Item | Estado |
+|---|---|
+| Cliente HTTP para `/api/chat` | **Inexistente.** Não há Ktor, OkHttp nem chamada ao Gemma. O cérebro é só regras locais. |
+| `KAIRO_NEWS_BASE_URL` | Vazio em `gradle.properties`. Só entra no `DeviceSnapshot` como `news_base_url`. |
+| Módulo de notícias (`kairo_brain/news.py`) | Chama `GET {base}/v1/news?q=<tema>&lang=pt` com `urllib`, **sem cabeçalho de autenticação**. |
+| Token | Não existe mecanismo. Não deve ir para código, Gradle nem APK. |
+| Timeouts / erros | Notícias: 8 s, erros traduzidos para português. Chat: não existe. |
+| Histórico / sessão | Contexto local em memória (`context.py`) e memória cifrada para notas. Não é enviado a nenhum servidor. |
+
+## Estado verificado na VPS (a partir do sandbox, só leitura)
+
+| Pedido | Resultado |
+|---|---|
+| `GET https://3080-agrlrgekn5w5egxrbtjgpldyo4.instabox.tech/health` | Responde: `{"status":"ok","service":"kairo-api","model":"gemma3:4b"}` |
+| `GET …/v1/news?q=teste&lang=pt` | Erro ao ler (código não visível). **Rota não confirmada.** |
+| `POST /api/chat` | **Não testado.** O contrato (campos, cabeçalho do token) não é conhecido. |
+
+## Bloqueios antes de implementar
+
+1. **Código da API (`/opt/kairo-api/index.js`)** — sem ele não se sabe o formato exato de `/api/chat`, o nome do cabeçalho do token, nem se existe `/v1/news`. Enviar sem segredos (ver `grep` abaixo).
+2. **Forma de guardar o token no telemóvel** — proposta: Android Keystore (AES-GCM, mesmo mecanismo da memória cifrada), introduzido pelo utilizador num ecrã próprio; nunca no código.
+
+## Comandos de leitura pedidos (sem segredos)
+
+```bash
+cd /opt/kairo-api
+grep -nE 'app\.(get|post|use|listen)|Authorization|Bearer|req\.headers|trust proxy|HOST|PORT' index.js
+```
