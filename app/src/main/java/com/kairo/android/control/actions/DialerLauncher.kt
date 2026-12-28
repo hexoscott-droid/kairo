@@ -19,9 +19,9 @@ class DialerLauncher(private val context: Context) {
             }
             context.startActivity(intent)
             Log.d("KAIRO-CTRL", "Discador aberto com $cleaned")
-            Result.success(cleaned)
+            Result.success("Discador aberto com $cleaned. Toque em ligar para confirmar.")
         } catch (e: Exception) {
-            Result.failure(e)
+            Result.failure(Exception("nao encontrei o discador"))
         }
     }
 }

@@ -27,6 +27,8 @@ class Context:
     last_target: Optional[str] = None
     pending_intention: Optional[dict] = None
     topic: Optional[str] = None
+    last_alarm: Optional[str] = None
+    last_action: Optional[str] = None
 
     def add(self, role: str, text: str) -> None:
         self.turns.append(Turn(role=role, text=text))
@@ -42,3 +44,5 @@ class Context:
         self.last_target = None
         self.pending_intention = None
         self.topic = None
+        self.last_alarm = None
+        self.last_action = None
