@@ -40,3 +40,19 @@ grep -nE 'app\.(get|post|use|listen)|Authorization|Bearer|req\.headers|trust pro
 - Segurança: `helmet`, `express.json` com limite de 32 kb.
 - Bind: `HOST` por omissão é `127.0.0.1` (linha 15). A auditoria anterior apontava `0.0.0.0:3080`; confirmar a variável `HOST` no serviço `kairo-api` (sem mostrar valores de segredos).
 - Falta ver: corpo de `/api/chat` (linhas 16–155): campos aceites, formato da resposta, streaming, limites.
+
+## Contrato real de `POST /api/chat` (lido em `/opt/kairo-api/index.js`)
+
+- Cabeçalho: `Authorization: Bearer <API_TOKEN>`. Sem token ou token errado → 401.
+- Corpo: `{"messages":[{"role":"user"|"assistant","content":"…"}]}`, 1 a 12 mensagens, a última tem de ser `user`, `content` até 6000 caracteres.
+- Resposta 200: `{"reply":"…","model":"gemma3:4b","done":true}`. Sem streaming.
+- Erros: 400 (formato), 401 (token), 429 (20 pedidos por 5 min), 502 (motor), 504 (120 s).
+- Sistema: prompt de acessibilidade em pt-MZ, `temperature 0.3`, `num_predict 350`.
+- Risco: o `rateLimit` não tem `trust proxy`. Atrás do túnel e do Caddy, todos os clientes podem partilhar um IP e o limite de 20/5 min passa a ser comum.
+- Não existe `/v1/news`. A pesquisa de notícias precisa de rota nova ou de outra fonte.
+
+## Estado da implementação
+
+- `app/src/main/python/kairo_brain/vps_chat.py`: cliente Python (urllib). Recebe URL e token como argumentos; não os guarda nem os imprime. Erros traduzidos para português. Exige HTTPS fora de 127.0.0.1/localhost.
+- `tests/python/test_vps_chat.py`: 16 testes contra um servidor local que imita o contrato (sucesso, contexto, limites de tamanho, 401, 429, 502, HTML inválido, resposta vazia, timeout, falha de rede, token nunca em erros). Total Python: 59 testes OK.
+- **Ainda não ligado** ao pipeline nem ao Android. Falta decidir que pedidos vão para a VPS, o armazenamento seguro do token no telemóvel e a integração no `MainActivity`. Não há teste no telemóvel ainda.
