@@ -6,6 +6,8 @@ Ordem de tratamento de cada mensagem:
   3. Gerador: produz o BrainOutput (pode abrir uma tarefa pendente).
 """
 import json
+import re
+from datetime import datetime, timedelta, timezone
 
 from .contract import BrainOutput, Speak, SpeakAndAct, AskClarification, AskConfirmation, \
     NeedsPermission, Refuse, Error, output_kind
@@ -22,7 +24,35 @@ from . import device as DEV
 VPS_INTENTS = {"AMBIGUA", "PESQUISA"}
 PESQUISA_NOTE = " Esta resposta vem do modelo, sem pesquisa na internet."
 
+# Maputo usa UTC+2 todo o ano (sem horario de verao).
+MAPUTO_TZ = timezone(timedelta(hours=2))
+_WEEKDAYS = ["segunda-feira", "terca-feira", "quarta-feira", "quinta-feira",
+             "sexta-feira", "sabado", "domingo"]
+_MONTHS = ["janeiro", "fevereiro", "marco", "abril", "maio", "junho", "julho",
+           "agosto", "setembro", "outubro", "novembro", "dezembro"]
+SPOKEN_MAX_SENTENCES = 2
+SPOKEN_MAX_CHARS = 400
+
 _FORBIDDEN = str.maketrans({"#": " ", "*": " ", "`": " ", "\u2022": " "})
+
+
+def context_prefix(now=None) -> str:
+    """Data e hora atuais (Maputo) e instrucao de brevidade, para anexar a mensagem."""
+    n = (now or datetime.now(MAPUTO_TZ)).astimezone(MAPUTO_TZ)
+    data = f"{_WEEKDAYS[n.weekday()]}, {n.day} de {_MONTHS[n.month - 1]} de {n.year}"
+    return (f"[Data e hora atuais em Maputo: {data}, {n:%H:%M}. "
+            f"Nao sabes outras horas nem noticias de hoje. "
+            f"Responde em no maximo duas frases.] ")
+
+
+def shorten_for_speech(reply: str) -> str:
+    """Limita a resposta a duas frases e a 400 caracteres (leitura por voz)."""
+    text = " ".join((reply or "").split())
+    parts = re.split(r"(?<=[.!?])\s+", text)
+    out = " ".join(parts[:SPOKEN_MAX_SENTENCES]).strip()
+    if len(out) > SPOKEN_MAX_CHARS:
+        out = out[:SPOKEN_MAX_CHARS].rsplit(" ", 1)[0].rstrip(",;:") + "."
+    return out
 
 
 def _speakable(text: str) -> str:
@@ -62,19 +92,21 @@ class Pipeline:
         self._record(text, out)
         return out
 
-    def _ask_vps(self, text: str, intent: str, vps) -> BrainOutput:
+    def _ask_vps(self, text: str, intent: str, vps, now=None) -> BrainOutput:
         from . import vps_chat
         base, token = vps
         # Contexto recente (ultimas trocas) + a mensagem atual; so papeis user/assistant.
         msgs = [{"role": "user" if t.role == "user" else "assistant", "content": t.text}
                 for t in self.context.recent(8)]
-        msgs.append({"role": "user", "content": text})
+        # O modelo nao tem relogio: a data e a hora atuais vao no pedido, e a resposta
+        # e pedida curta. Isto NAO fica no historico guardado.
+        msgs.append({"role": "user", "content": context_prefix(now) + text})
         try:
             r = vps_chat.chat(base, token, msgs)
         except vps_chat.ChatError as e:
             return Speak(str(e))
         note = PESQUISA_NOTE if intent == "PESQUISA" else ""
-        return Speak(r.reply + note)
+        return Speak(shorten_for_speech(r.reply) + note)
 
     def _record(self, user_text: str, out: BrainOutput) -> None:
         ctx = self.context

@@ -43,6 +43,10 @@ class _Handler(BaseHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(b"<html>erro</html>")
             return
+        if mode == "longo":
+            longo = ("Claro. Um algoritmo e uma receita. Passo um. Passo dois. "
+                     "Passo tres. Passo quatro. " + "Mais texto. " * 100)
+            return self._send(200, {"reply": longo, "model": "gemma3:4b", "done": True})
         if mode == "vazio":
             return self._send(200, {"reply": "   ", "model": "gemma3:4b", "done": True})
         return self._send(200, {"reply": "Boa tarde, Senhor.", "model": "gemma3:4b", "done": True})
@@ -212,7 +216,8 @@ class PipelineVpsRoutingTests(unittest.TestCase):
         out = self.p.handle("explica-me o que e um algoritmo", vps=(self.base, TOKEN))
         self.assertEqual(out.text, "Boa tarde, Senhor.")
         sent = _Handler.seen[-1]["body"]["messages"]
-        self.assertEqual(sent[-1], {"role": "user", "content": "explica-me o que e um algoritmo"})
+        self.assertEqual(sent[-1]["role"], "user")
+        self.assertTrue(sent[-1]["content"].endswith("explica-me o que e um algoritmo"))
 
     def test_pesquisa_geral_tem_aviso_de_modelo(self):
         out = self.p.handle("pesquisa sobre energia solar", vps=(self.base, TOKEN))
@@ -228,3 +233,55 @@ class PipelineVpsRoutingTests(unittest.TestCase):
         _Handler.mode = "502"
         out = self.p.handle("explica-me o que e um algoritmo", vps=(self.base, TOKEN))
         self.assertIn("motor de IA", out.text)
+
+
+class PromptContextTests(unittest.TestCase):
+    """Data/hora reais e brevidade no pedido; historico guardado sem o prefixo."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.server = HTTPServer(("127.0.0.1", 0), _Handler)
+        cls.base = f"http://127.0.0.1:{cls.server.server_address[1]}"
+        threading.Thread(target=cls.server.serve_forever, daemon=True).start()
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.server.shutdown()
+        cls.server.server_close()
+
+    def setUp(self):
+        from support import fresh_pipeline
+        _Handler.mode = "ok"
+        _Handler.seen = []
+        self.p = fresh_pipeline()
+
+    def test_prefixo_tem_data_hora_de_maputo_e_brevidade(self):
+        from datetime import datetime, timezone
+        from kairo_brain.pipeline import context_prefix
+        pre = context_prefix(datetime(2026, 12, 28, 21, 21, tzinfo=timezone.utc))
+        self.assertIn("23:21", pre)                    # UTC+2 (Maputo)
+        self.assertIn("segunda-feira, 28 de dezembro de 2026", pre)
+        self.assertIn("duas frases", pre)
+        self.assertIn("noticias de hoje", pre)         # nao inventar noticias
+
+    def test_pedido_leva_data_e_pergunta_original(self):
+        self.p.handle("explica-me o que e um algoritmo", vps=(self.base, TOKEN))
+        last = _Handler.seen[-1]["body"]["messages"][-1]["content"]
+        self.assertIn("Data e hora atuais em Maputo", last)
+        self.assertTrue(last.endswith("explica-me o que e um algoritmo"))
+
+    def test_historico_guardado_sem_prefixo(self):
+        self.p.handle("explica-me o que e um algoritmo", vps=(self.base, TOKEN))
+        guardado = [t.text for t in self.p.context.recent(8) if t.role == "user"]
+        self.assertEqual(guardado[-1], "explica-me o que e um algoritmo")
+
+    def test_resposta_longa_fica_em_duas_frases(self):
+        _Handler.mode = "longo"
+        out = self.p.handle("explica-me o que e um algoritmo", vps=(self.base, TOKEN))
+        self.assertLessEqual(len(out.text), 400 + 80)  # limite + nota de origem
+        self.assertNotIn("Passo tres", out.text)
+
+    def test_encurtar_sem_perder_frase_unica(self):
+        from kairo_brain.pipeline import shorten_for_speech
+        self.assertEqual(shorten_for_speech("Sao 23:21, Senhor."), "Sao 23:21, Senhor.")
+        self.assertEqual(shorten_for_speech("Um. Dois. Tres."), "Um. Dois.")

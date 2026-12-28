@@ -72,3 +72,13 @@ grep -nE 'app\.(get|post|use|listen)|Authorization|Bearer|req\.headers|trust pro
 - **Permissões novas:** apenas `INTERNET`.
 - **Testes:** 65 testes Python OK (incluindo roteamento e erros). CI do commit 7188462: sucesso (compilação do APK, testes, assinatura).
 - **Por verificar no telemóvel:** toda a parte Android (ecrã, Keystore, `/health`, conversa real). A suite ADB T19 foi atualizada, porque com servidor configurado a entrada incompreensível passa a ser respondida pelo Gemma.
+
+## Primeiro teste real no telemóvel (SM-A145F, 2026-12-28)
+
+Resultado: 6/6 casos tecnicamente OK. Contexto funciona (o nome "Shelton" foi recordado).
+
+Problemas de qualidade encontrados:
+- **Hora inventada:** o modelo respondeu "Atualmente são 15:47" (a hora real era 23:21). O modelo não tem relógio. Correção: o cliente envia data e hora atuais de Maputo (UTC+2) em cada pedido.
+- **Respostas longas:** vários parágrafos com sugestões. Correção: o cliente limita a resposta a duas frases e 400 caracteres. Não é possível alterar o prompt do servidor sem autorização.
+- **Limitação:** quando a primeira frase é só uma saudação ("Olá! Claro."), o corte deixa pouca informação.
+- **Pendente:** o servidor ainda usa `num_predict 350` e não tem `trust proxy`.
