@@ -5,6 +5,8 @@
     <uses-permission android:name="android.permission.RECORD_AUDIO" />
     <uses-permission android:name="android.permission.CALL_PHONE" />
     <uses-permission android:name="android.permission.READ_PHONE_STATE" />
+    <!-- Internet: so para falar com o servidor KAIRO (VPS), configurado pelo utilizador. -->
+    <uses-permission android:name="android.permission.INTERNET" />
 
     <queries>
         <intent>
@@ -40,6 +42,11 @@
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
         </activity>
+
+        <activity
+            android:name=".server.SettingsActivity"
+            android:exported="false"
+            android:label="Servidor KAIRO" />
 
         <!-- Acesso as notificacoes: o utilizador ativa nas definicoes do Android. -->
         <service

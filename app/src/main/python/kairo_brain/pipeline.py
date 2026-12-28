@@ -17,6 +17,11 @@ from . import personality as P
 from . import memory as MEM
 from . import device as DEV
 
+# Intencoes que vao ao Gemma na VPS (so quando ha servidor configurado).
+# Comandos locais (hora, apps, mensagens, memoria) e CONVERSA ficam sempre no telemovel.
+VPS_INTENTS = {"AMBIGUA", "PESQUISA"}
+PESQUISA_NOTE = " Esta resposta vem do modelo, sem pesquisa na internet."
+
 _FORBIDDEN = str.maketrans({"#": " ", "*": " ", "`": " ", "\u2022": " "})
 
 
@@ -28,7 +33,8 @@ class Pipeline:
     def __init__(self):
         self.context = Context()
 
-    def handle(self, text: str) -> BrainOutput:
+    def handle(self, text: str, vps=None) -> BrainOutput:
+        """vps: tuplo (url, token) do servidor KAIRO, ou None (so local)."""
         text = (text or "").strip()
         ctx = self.context
         sm = ctx.dialog
@@ -43,6 +49,8 @@ class Pipeline:
         if out is None and sm.state == AWAITING_CHOICE and sm.pending is not None \
                 and classified.intent not in COMMAND_INTENTS:
             out = AskClarification(sm.pending.question)
+        if out is None and vps and sm.pending is None and classified.intent in VPS_INTENTS:
+            out = self._ask_vps(text, classified.intent, vps)
         if out is None:
             if sm.pending is not None:
                 sm.clear_task()
@@ -53,6 +61,20 @@ class Pipeline:
                 {"intention": out.intention} if hasattr(out, "intention") else {}))
         self._record(text, out)
         return out
+
+    def _ask_vps(self, text: str, intent: str, vps) -> BrainOutput:
+        from . import vps_chat
+        base, token = vps
+        # Contexto recente (ultimas trocas) + a mensagem atual; so papeis user/assistant.
+        msgs = [{"role": "user" if t.role == "user" else "assistant", "content": t.text}
+                for t in self.context.recent(8)]
+        msgs.append({"role": "user", "content": text})
+        try:
+            r = vps_chat.chat(base, token, msgs)
+        except vps_chat.ChatError as e:
+            return Speak(str(e))
+        note = PESQUISA_NOTE if intent == "PESQUISA" else ""
+        return Speak(r.reply + note)
 
     def _record(self, user_text: str, out: BrainOutput) -> None:
         ctx = self.context
@@ -77,7 +99,8 @@ def update_device(payload) -> bool:
     return True
 
 
-def handle_for_android(text: str, files_dir=None, device_json=None, memory_store=None) -> dict:
+def handle_for_android(text: str, files_dir=None, device_json=None, memory_store=None,
+                       vps_url=None, vps_token=None) -> dict:
     global _PIPELINE
     if _PIPELINE is None:
         _PIPELINE = Pipeline()
@@ -87,7 +110,8 @@ def handle_for_android(text: str, files_dir=None, device_json=None, memory_store
         MEM.initialize(files_dir)      # fallback sem cifra (desktop/testes)
     if device_json:
         DEV.update(device_json)
-    out = _PIPELINE.handle(text)
+    vps = (vps_url, vps_token) if vps_url and vps_token else None
+    out = _PIPELINE.handle(text, vps=vps)
     kind = output_kind(out)
     text_val = ""
     for attr in ("text", "question", "reason"):

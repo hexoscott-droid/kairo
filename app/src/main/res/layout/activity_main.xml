@@ -14,6 +14,14 @@
         android:textColor="#888888" />
 
     <TextView
+        android:id="@+id/serverStatusText"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:text="Servidor: a verificar"
+        android:textSize="12sp"
+        android:textColor="#888888" />
+
+    <TextView
         android:id="@+id/outputText"
         android:layout_width="match_parent"
         android:layout_height="0dp"
@@ -47,4 +55,10 @@
             android:layout_weight="1"
             android:text="@string/mic" />
     </LinearLayout>
+
+    <Button
+        android:id="@+id/serverSettingsButton"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:text="Servidor KAIRO" />
 </LinearLayout>

@@ -14,6 +14,11 @@ import com.kairo.android.control.ActionDispatcher
 import com.kairo.android.control.actions.DeviceSnapshot
 import com.kairo.android.control.permissions.PermissionGuard
 import com.kairo.android.memory.EncryptedMemoryBridge
+import com.kairo.android.server.ServerSettings
+import com.kairo.android.server.SettingsActivity
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 import com.kairo.android.voice.VoiceController
 import android.content.Intent
 import android.util.Base64
@@ -38,6 +43,8 @@ class MainActivity : AppCompatActivity() {
     private lateinit var dispatcher: ActionDispatcher
     private lateinit var guard: PermissionGuard
     private lateinit var memory: EncryptedMemoryBridge
+    private lateinit var serverSettings: ServerSettings
+    private lateinit var serverStatus: TextView
 
     private val REQ_PERMISSIONS = 1001
 
@@ -57,6 +64,11 @@ class MainActivity : AppCompatActivity() {
         dispatcher = ActionDispatcher(this)
         guard = PermissionGuard(this)
         memory = EncryptedMemoryBridge(this)
+        serverSettings = ServerSettings(this)
+        serverStatus = findViewById(R.id.serverStatusText)
+        findViewById<Button>(R.id.serverSettingsButton).setOnClickListener {
+            startActivity(Intent(this, SettingsActivity::class.java))
+        }
 
         voice = VoiceController(
             context = this,
@@ -86,6 +98,23 @@ class MainActivity : AppCompatActivity() {
 
         requestMissingPermissions()
         handleDebugIntent(intent)
+    }
+
+    override fun onResume() {
+        super.onResume()
+        if (::serverStatus.isInitialized) serverStatus.text = serverStatusText()
+    }
+
+    /** Estado real: so "ligado" depois de uma verificacao bem-sucedida. */
+    private fun serverStatusText(): String {
+        if (!serverSettings.isConfigured()) return "Servidor: não configurado"
+        val last = serverSettings.lastCheck() ?: return "Servidor: configurado, ainda não verificado"
+        val hora = SimpleDateFormat("HH:mm", Locale.getDefault()).format(Date(last.atMillis))
+        return if (last.ok) {
+            "Servidor: ligado (verificado às $hora, ${last.latencyMs} ms)"
+        } else {
+            "Servidor: sem resposta (última tentativa às $hora)"
+        }
     }
 
     override fun onNewIntent(intent: Intent?) {
@@ -179,8 +208,10 @@ class MainActivity : AppCompatActivity() {
             val py = Python.getInstance()
             val pipeline = py.getModule("kairo_brain.pipeline")
             val snapshot = DeviceSnapshot.build(this).toString()
+            // Servidor VPS: vazio = so local. O token nunca sai daqui para logs.
             val result = pipeline.callAttr(
-                "handle_for_android", text, this.filesDir.absolutePath, snapshot, memory
+                "handle_for_android", text, this.filesDir.absolutePath, snapshot, memory,
+                serverSettings.url(), serverSettings.token()
             )
             BrainResult(
                 kind = result.callAttr("get", "kind")?.toString() ?: "?",

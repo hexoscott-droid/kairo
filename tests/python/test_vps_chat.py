@@ -177,3 +177,54 @@ class VpsChatTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class PipelineVpsRoutingTests(unittest.TestCase):
+    """Roteamento: so AMBIGUA e PESQUISA chegam a VPS; comandos locais nunca."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.server = HTTPServer(("127.0.0.1", 0), _Handler)
+        cls.base = f"http://127.0.0.1:{cls.server.server_address[1]}"
+        threading.Thread(target=cls.server.serve_forever, daemon=True).start()
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.server.shutdown()
+        cls.server.server_close()
+
+    def setUp(self):
+        from support import fresh_pipeline
+        _Handler.mode = "ok"
+        _Handler.seen = []
+        self.p = fresh_pipeline()
+
+    def test_comando_local_nao_vai_a_vps(self):
+        out = self.p.handle("que horas sao", vps=(self.base, TOKEN))
+        self.assertEqual(_Handler.seen, [])  # nenhum pedido a VPS
+        self.assertEqual(out.intention.action, "GET_TIME")  # acao local, executada no telemovel
+
+    def test_conversa_fica_local(self):
+        self.p.handle("ola", vps=(self.base, TOKEN))
+        self.assertEqual(_Handler.seen, [])
+
+    def test_ambigua_vai_a_vps_com_historico(self):
+        out = self.p.handle("explica-me o que e um algoritmo", vps=(self.base, TOKEN))
+        self.assertEqual(out.text, "Boa tarde, Senhor.")
+        sent = _Handler.seen[-1]["body"]["messages"]
+        self.assertEqual(sent[-1], {"role": "user", "content": "explica-me o que e um algoritmo"})
+
+    def test_pesquisa_geral_tem_aviso_de_modelo(self):
+        out = self.p.handle("pesquisa sobre energia solar", vps=(self.base, TOKEN))
+        self.assertIn("sem pesquisa na internet", out.text)
+        self.assertIn("Boa tarde", out.text)
+
+    def test_sem_servidor_mantem_comportamento_local(self):
+        out = self.p.handle("explica-me o que e um algoritmo", vps=None)
+        self.assertEqual(_Handler.seen, [])
+        self.assertNotIn("Boa tarde", getattr(out, "text", "") or "")
+
+    def test_erro_do_servidor_vira_fala_honesta(self):
+        _Handler.mode = "502"
+        out = self.p.handle("explica-me o que e um algoritmo", vps=(self.base, TOKEN))
+        self.assertIn("motor de IA", out.text)

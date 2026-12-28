@@ -106,7 +106,8 @@ run_case T17 "o que te disse sobre reuniao" "SPEAK" "memoria: consultar" "reunia
 
 # --- Robustez
 run_case T18 "compra um carro" "REFUSE" "fora de ambito (recusa)" "alcance"
-run_case T19 "xpto qwerty zz" "ASK_CLARIFICATION|REFUSE" "entrada incompreensivel"
+# Com servidor configurado, entradas nao reconhecidas vao a VPS (SPEAK); sem servidor, sao recusadas.
+run_case T19 "xpto qwerty zz" "ASK_CLARIFICATION|REFUSE|SPEAK" "entrada incompreensivel"
 
 if [ "$REBOOT" -eq 1 ]; then
   echo; echo "A reiniciar o telemovel..."
