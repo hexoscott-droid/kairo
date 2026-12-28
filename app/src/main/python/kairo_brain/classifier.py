@@ -265,11 +265,24 @@ def classify(text, context=None):
     t = text.strip().lower()
     if not t:
         return Classified(AMBIGUA, 0.20, text)
+    plain = _normalize_command(t)
 
-    # 0. Confirmations
-    if t in ("sim", "yes", "confirma", "confirmo", "ok", "vai", "forca"):
+    # 0. Natural confirmations and refusals (punctuation and accents ignored).
+    if plain in (
+        "sim", "sim por favor", "sim faz", "sim pode", "sim pode fazer",
+        "sim confirmo", "pode fazer", "podes fazer", "pode", "podes",
+        "esta bem", "ta bem", "esta bom", "ok", "okay", "confirmo",
+        "confirma", "confirmar", "claro", "claro que sim", "com certeza",
+        "faz isso", "faca isso", "faz", "forca", "vai", "isso", "isso mesmo",
+        "yes",
+    ):
         return Classified(CONFIRMACAO_SIM, 0.90, text)
-    if t in ("nao", "no", "cancela", "cancelar", "para", "stop"):
+    if plain in (
+        "nao", "no", "nao quero", "nao obrigado", "nao obrigada",
+        "nao faz", "nao faca", "nao pode", "nao precisa", "cancela",
+        "cancelar", "cancela isso", "deixa estar", "deixa", "deixa para la",
+        "para", "parar", "stop", "desiste", "desistir", "nem pensar",
+    ):
         return Classified(CONFIRMACAO_NAO, 0.90, text)
 
     # 1. Context references
@@ -284,8 +297,6 @@ def classify(text, context=None):
             r = _ref_action(m.group(1), context.last_target, text)
             if r:
                 return r
-
-    plain = _normalize_command(t)
 
     # 2. Info queries (device)
     if _BATT_RE.search(plain):

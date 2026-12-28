@@ -7,9 +7,10 @@ import android.os.Looper
 import android.speech.tts.TextToSpeech
 import android.speech.tts.UtteranceProgressListener
 import android.util.Log
+import com.kairo.android.voice.VoiceOutput
 import java.util.Locale
 
-class TextToSpeechManager(private val context: Context) {
+class TextToSpeechManager(private val context: Context) : VoiceOutput {
     private var tts: TextToSpeech? = null
     private var ready = false
     private var pendingText: String? = null
@@ -19,7 +20,7 @@ class TextToSpeechManager(private val context: Context) {
     private var utteranceCounter = 0
     private val main = Handler(Looper.getMainLooper())
 
-    fun init(onReady: () -> Unit) {
+    override fun init(onReady: () -> Unit) {
         if (tts != null) return
         tts = TextToSpeech(context) { status ->
             if (status == TextToSpeech.SUCCESS) {
@@ -81,7 +82,7 @@ class TextToSpeechManager(private val context: Context) {
 
     fun isSpeaking(): Boolean = currentUtteranceId != null
 
-    fun speak(text: String, onDone: (() -> Unit)? = null) {
+    override fun speak(text: String, onDone: (() -> Unit)?) {
         if (!ready) {
             pendingText = text
             pendingOnDone = onDone
@@ -102,7 +103,7 @@ class TextToSpeechManager(private val context: Context) {
         }
     }
 
-    fun stop() {
+    override fun stop() {
         pendingText = null
         pendingOnDone = null
         onDoneCallback = null
@@ -114,7 +115,7 @@ class TextToSpeechManager(private val context: Context) {
         }
     }
 
-    fun destroy() {
+    override fun destroy() {
         stop()
         try {
             tts?.shutdown()

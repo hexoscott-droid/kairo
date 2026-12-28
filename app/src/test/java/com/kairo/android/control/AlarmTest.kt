@@ -74,6 +74,13 @@ class AlarmTest {
     }
 
     @Test
+    fun timeAlreadyPassedTodayIsDetectedForTomorrowConfirmation() {
+        assertFalse(AlarmTime.isPassedToday(9, 30, at(9, 27), zone))
+        assertTrue(AlarmTime.isPassedToday(9, 30, at(9, 30), zone))
+        assertTrue(AlarmTime.isPassedToday(9, 30, at(9, 31), zone))
+    }
+
+    @Test
     fun nextTriggerRollsToNextDayWhenTimeHasPassed() {
         val now = at(10, 0)
         val target = AlarmTime.nextTriggerMillis(9, 30, now, zone)

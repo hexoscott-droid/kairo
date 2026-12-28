@@ -33,6 +33,22 @@ object AlarmTime {
         return calendar.timeInMillis
     }
 
+    /** True when hour:minute today is already in the past (or exactly now). */
+    fun isPassedToday(
+        hour: Int,
+        minute: Int,
+        nowMillis: Long = System.currentTimeMillis(),
+        timeZone: TimeZone = TimeZone.getDefault()
+    ): Boolean {
+        val calendar = Calendar.getInstance(timeZone)
+        calendar.timeInMillis = nowMillis
+        calendar.set(Calendar.HOUR_OF_DAY, hour)
+        calendar.set(Calendar.MINUTE, minute)
+        calendar.set(Calendar.SECOND, 0)
+        calendar.set(Calendar.MILLISECOND, 0)
+        return calendar.timeInMillis <= nowMillis
+    }
+
     /** Approximate whole minutes left, rounded up so a partial minute counts. */
     fun remainingMinutes(targetMillis: Long, nowMillis: Long): Long {
         val diff = targetMillis - nowMillis

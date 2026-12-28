@@ -21,7 +21,8 @@ import java.util.concurrent.atomic.AtomicBoolean
 data class PendingChat(
     val message: String,
     val screenContext: String?,
-    val requestId: String
+    val requestId: String,
+    val newTopic: Boolean = false
 )
 
 /**
@@ -153,12 +154,17 @@ class KairoAI(context: Context) {
      * failures keep the request for a safe retry with the same X-Request-Id.
      * A cancelled request is never retried.
      */
-    fun chat(message: String, screenContext: String? = null): ApiResult<ChatReply> {
+    fun chat(
+        message: String,
+        screenContext: String? = null,
+        newTopic: Boolean = false
+    ): ApiResult<ChatReply> {
         return chatInternal(
             message = message,
             screenContext = screenContext,
             requestId = UUID.randomUUID().toString(),
-            allowQueue = true
+            allowQueue = true,
+            newTopic = newTopic
         )
     }
 
@@ -169,7 +175,8 @@ class KairoAI(context: Context) {
             message = pending.message,
             screenContext = pending.screenContext,
             requestId = pending.requestId,
-            allowQueue = false
+            allowQueue = false,
+            newTopic = pending.newTopic
         )
     }
 
@@ -177,12 +184,17 @@ class KairoAI(context: Context) {
      * Save a chat request when the phone is known to be offline.
      * The request stays in memory only (private messages are not written to disk).
      */
-    fun deferChat(message: String, screenContext: String? = null) {
+    fun deferChat(
+        message: String,
+        screenContext: String? = null,
+        newTopic: Boolean = false
+    ) {
         synchronized(pendingLock) {
             pendingChat = PendingChat(
                 message = message,
                 screenContext = screenContext,
-                requestId = UUID.randomUUID().toString()
+                requestId = UUID.randomUUID().toString(),
+                newTopic = newTopic
             )
         }
     }
@@ -227,7 +239,8 @@ class KairoAI(context: Context) {
         message: String,
         screenContext: String?,
         requestId: String,
-        allowQueue: Boolean
+        allowQueue: Boolean,
+        newTopic: Boolean = false
     ): ApiResult<ChatReply> {
         if (!inFlight.compareAndSet(false, true)) {
             return ApiResult.Failure("BUSY", "Ja existe um pedido em curso.")
@@ -251,14 +264,21 @@ class KairoAI(context: Context) {
         try {
             var retriedWithoutHistory = false
             while (result == null) {
-                val snapshot = synchronized(historyLock) { history.toList() }
+                // A new topic after a finished action starts without the old
+                // action turns, so the model does not continue the old task.
+                val snapshot = if (newTopic) emptyList() else
+                    synchronized(historyLock) { history.toList() }
                 val attempt: ApiResult<ChatReply> = try {
                     val reply = if (settings.mode() == ApiMode.SIMPLE) {
                         // The Node API accepts 1..12 messages with user/assistant
                         // roles and the last message from the user. The builder
                         // keeps the current message, keeps recent turns and
                         // folds older turns into a short summary.
-                        val userText = buildSimpleUserText(message, screenContext)
+                        val userText = PromptBuilder.buildUserText(
+                            message = message,
+                            screenContext = screenContext,
+                            newTopic = newTopic
+                        )
                         val messages = ChatHistoryBuilder.build(snapshot, userText)
                         api.simpleChat(messages, requestId)
                     } else {
@@ -307,7 +327,7 @@ class KairoAI(context: Context) {
                 failure.code == "NETWORK_ERROR" -> {
                     if (allowQueue) {
                         synchronized(pendingLock) {
-                            pendingChat = PendingChat(message, screenContext, requestId)
+                            pendingChat = PendingChat(message, screenContext, requestId, newTopic)
                         }
                     }
                     // On a failed retry keep the pending request for later.
@@ -320,19 +340,6 @@ class KairoAI(context: Context) {
             }
         }
         return finalResult
-    }
-
-    private fun buildSimpleUserText(message: String, screenContext: String?): String {
-        val parts = ArrayList<String>()
-        parts.add(SYSTEM_RULES)
-        if (!screenContext.isNullOrBlank()) {
-            parts.add(
-                SCREEN_CONTEXT_PROMPT + "\n" +
-                    screenContext.trim().take(MAX_SCREEN_CONTEXT)
-            )
-        }
-        parts.add(message)
-        return parts.joinToString("\n\n")
     }
 
     private fun appendHistory(user: String, assistant: String) {
@@ -405,17 +412,5 @@ class KairoAI(context: Context) {
         // older turns as a short summary.
         private const val MAX_STORED_HISTORY = 24
         private const val MAX_V1_HISTORY = 10
-        private const val MAX_SCREEN_CONTEXT = 1200
-        private const val SCREEN_CONTEXT_PROMPT =
-            "Contexto real do ecra do telemovel, obtido da arvore de acessibilidade. " +
-                "Usa apenas estes elementos. Nao inventes botoes, posicoes ou textos."
-        private const val SYSTEM_RULES =
-            "Regras obrigatorias do KAIRO para este pedido:\n" +
-                "- Nunca inventes menus, configuracoes, botoes ou funcionalidades. Se nao tens a certeza, diz que nao sabes e explica a limitacao.\n" +
-                "- Distingue as funcionalidades do WhatsApp das funcionalidades do Android. O WhatsApp nao tem um menu de comandos de voz do KAIRO.\n" +
-                "- Usa apenas elementos reais do ecra fornecidos pelo contexto de acessibilidade. Nao inventes posicoes, textos nem passos.\n" +
-                "- Responde em portugues de Mocambique, curto e claro, para uma pessoa cega ou com baixa visao. Quando explica, da passos numerados e curtos.\n" +
-                "- Nao inventes noticias nem informacao em tempo real. Se nao tiveres uma fonte actualizada, diz claramente que nao consegues consultar. Se a pergunta estiver incompleta, pede para especificar o assunto.\n" +
-                "- Os alarmes, chamadas, mensagens e apps sao executados pelo telefone. Nunca afirmes que criaste, cancelaste ou abriste algo sem confirmacao do Android."
     }
 }

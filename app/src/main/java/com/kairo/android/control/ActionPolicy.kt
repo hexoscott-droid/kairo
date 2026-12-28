@@ -3,6 +3,12 @@ package com.kairo.android.control
 import java.text.Normalizer
 import java.util.Locale
 
+enum class Confirmation {
+    YES,
+    NO,
+    NONE
+}
+
 /**
  * Fixed allow-list of actions the AI or the local brain may request.
  * The model can never run Kotlin, shell commands, or arbitrary actions.
@@ -21,6 +27,7 @@ object ActionPolicy {
         "PREPARE_MESSAGE",
         "SET_ALARM",
         "LIST_ALARMS",
+        "GET_ALARM_STATUS",
         "ALARM_REMAINING",
         "CANCEL_ALARM",
         "REPEAT_ALARM"
@@ -34,24 +41,86 @@ object ActionPolicy {
         "REPEAT_ALARM"
     )
 
+    private val YES_PHRASES = setOf(
+        "sim",
+        "sim por favor",
+        "sim faz",
+        "sim pode",
+        "sim pode fazer",
+        "sim confirmo",
+        "pode fazer",
+        "podes fazer",
+        "pode",
+        "podes",
+        "esta bem",
+        "ta bem",
+        "esta bom",
+        "tudo bem",
+        "ok",
+        "okay",
+        "confirmo",
+        "confirma",
+        "confirmar",
+        "claro",
+        "claro que sim",
+        "com certeza",
+        "certeza",
+        "faz isso",
+        "faca isso",
+        "faz",
+        "forca",
+        "vai",
+        "isso",
+        "isso mesmo"
+    )
+
+    private val NO_PHRASES = setOf(
+        "nao",
+        "nao quero",
+        "nao obrigado",
+        "nao obrigada",
+        "nao faz",
+        "nao faca",
+        "nao pode",
+        "nao precisa",
+        "cancela",
+        "cancelar",
+        "cancela isso",
+        "deixa estar",
+        "deixa",
+        "deixa para la",
+        "para",
+        "parar",
+        "stop",
+        "desiste",
+        "desistir",
+        "nem pensar"
+    )
+
     fun isAllowed(action: String): Boolean = action in ALLOWED
 
     fun requiresConfirmation(action: String): Boolean = action in CONFIRMATION_REQUIRED
 
-    /** Lowercase text without accents and with single spaces. */
+    /** Lowercase text without accents, punctuation or repeated spaces. */
     fun normalize(text: String): String {
         val decomposed = Normalizer.normalize(text.trim(), Normalizer.Form.NFD)
         val plain = decomposed.replace(Regex("\\p{M}+"), "")
-        return plain.lowercase(Locale.ROOT).replace(Regex("\\s+"), " ").trim()
+        val noPunctuation = plain.replace(Regex("[^A-Za-z0-9 ]"), " ")
+        return noPunctuation.lowercase(Locale.ROOT).replace(Regex("\\s+"), " ").trim()
     }
 
-    fun isYes(text: String): Boolean = normalize(text) in setOf(
-        "sim", "confirmo", "confirma", "confirmar", "ok", "vai", "forca", "podes", "faz"
-    )
+    /** Natural yes/no answers, tolerant of punctuation and accents. */
+    fun classifyConfirmation(text: String): Confirmation {
+        val phrase = normalize(text)
+        if (phrase.isEmpty()) return Confirmation.NONE
+        if (phrase in YES_PHRASES) return Confirmation.YES
+        if (phrase in NO_PHRASES) return Confirmation.NO
+        return Confirmation.NONE
+    }
 
-    fun isNo(text: String): Boolean = normalize(text) in setOf(
-        "nao", "cancela", "cancelar", "para", "parar", "stop", "desiste"
-    )
+    fun isYes(text: String): Boolean = classifyConfirmation(text) == Confirmation.YES
+
+    fun isNo(text: String): Boolean = classifyConfirmation(text) == Confirmation.NO
 
     fun isEndSessionCommand(text: String): Boolean = normalize(text) in setOf(
         "terminar sessao",
@@ -66,7 +135,7 @@ object ActionPolicy {
         "sair da sessao",
         "sair do kairo",
         "desliga o kairo",
-        "desliga-te",
+        "desliga te",
         "adeus kairo"
     )
 

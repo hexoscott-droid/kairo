@@ -19,6 +19,12 @@ class Pipeline:
             return Refuse(P.REFUSE_UNKNOWN)
         classified = classify(text, self.context)
         self.last_intent = classified.intent
+        # A new general question or conversation starts a fresh topic. The
+        # previous action and alarm context must not leak into it.
+        if classified.intent in ("CONVERSA", "AMBIGUA", "NOTICIAS"):
+            self.context.last_alarm = None
+            self.context.last_action = None
+            self.context.last_target = None
         output = generate(classified, self.context)
         if hasattr(output, "text") and not P.speakable(output.text):
             output = Speak(P.REFUSE_UNKNOWN)

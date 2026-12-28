@@ -8,8 +8,9 @@ import android.speech.RecognitionListener
 import android.speech.RecognizerIntent
 import android.speech.SpeechRecognizer
 import android.util.Log
+import com.kairo.android.voice.VoiceInput
 
-class SpeechRecognizerManager(private val context: Context) {
+class SpeechRecognizerManager(private val context: Context) : VoiceInput {
     private data class Callbacks(
         val onResult: (String) -> Unit,
         val onError: (Int, String) -> Unit,
@@ -107,12 +108,12 @@ class SpeechRecognizerManager(private val context: Context) {
         })
     }
 
-    fun isAvailable(): Boolean = SpeechRecognizer.isRecognitionAvailable(context)
+    override fun isAvailable(): Boolean = SpeechRecognizer.isRecognitionAvailable(context)
 
-    fun startListening(
+    override fun startListening(
         onResult: (String) -> Unit,
         onError: (Int, String) -> Unit,
-        onPartial: (String) -> Unit = {}
+        onPartial: (String) -> Unit
     ) {
         if (isListening) return
         callbacks = Callbacks(onResult, onError, onPartial)
@@ -132,8 +133,8 @@ class SpeechRecognizerManager(private val context: Context) {
             putExtra(RecognizerIntent.EXTRA_LANGUAGE_PREFERENCE, "pt-PT")
             putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
             putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 5)
-            putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 1200L)
-            putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, 800L)
+            putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 900L)
+            putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, 500L)
             putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_MINIMUM_LENGTH_MILLIS, 800L)
             if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) {
                 putExtra(RecognizerIntent.EXTRA_PREFER_OFFLINE, true)
@@ -149,7 +150,7 @@ class SpeechRecognizerManager(private val context: Context) {
     }
 
     /** Stop and ignore any pending callback from the current recognition. */
-    fun cancel() {
+    override fun cancel() {
         callbacks = null
         if (isListening) {
             try {
@@ -161,7 +162,7 @@ class SpeechRecognizerManager(private val context: Context) {
         }
     }
 
-    fun destroy() {
+    override fun destroy() {
         cancel()
         try {
             recognizer?.destroy()

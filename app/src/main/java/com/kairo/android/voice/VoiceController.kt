@@ -1,9 +1,6 @@
 package com.kairo.android.voice
 
 import android.content.Context
-import android.os.Handler
-import android.os.Looper
-import android.speech.SpeechRecognizer
 import com.kairo.android.voice.stt.SpeechRecognizerManager
 import com.kairo.android.voice.tts.TextToSpeechManager
 
@@ -11,22 +8,44 @@ import com.kairo.android.voice.tts.TextToSpeechManager
  * Continuous voice session:
  * tap once -> listen -> detect pause -> think -> speak -> listen again.
  * The session ends only by the main button or a spoken end command.
+ *
+ * Recognition, speech and scheduling are injected so the session logic can
+ * be tested without Android. No two replies are spoken at the same time:
+ * a new reply stops the previous utterance and stale completion callbacks
+ * are ignored.
  */
 class VoiceController(
-    context: Context,
+    private val stt: VoiceInput,
+    private val tts: VoiceOutput,
+    private val scheduler: VoiceScheduler,
     private val onStateChange: (String) -> Unit,
-    private val onTranscript: (String) -> Unit
+    private val onTranscript: (String) -> Unit,
+    private val onTiming: (String, Long) -> Unit = { _, _ -> },
+    private val now: () -> Long = { System.nanoTime() }
 ) {
-    private val stt = SpeechRecognizerManager(context)
-    private val tts = TextToSpeechManager(context)
-    private val main = Handler(Looper.getMainLooper())
+    constructor(
+        context: Context,
+        onStateChange: (String) -> Unit,
+        onTranscript: (String) -> Unit,
+        onTiming: (String, Long) -> Unit = { _, _ -> }
+    ) : this(
+        stt = SpeechRecognizerManager(context),
+        tts = TextToSpeechManager(context),
+        scheduler = MainThreadScheduler(),
+        onStateChange = onStateChange,
+        onTranscript = onTranscript,
+        onTiming = onTiming
+    )
 
     private var onUtteranceHandler: ((String) -> Unit)? = null
     private var sessionActive = false
     private var awaitingReply = false
     private var sessionGeneration = 0
     private var listenGeneration = 0
+    private var speakGeneration = 0
     private var consecutiveErrors = 0
+    private var listenStartedAt = 0L
+    private var speakStartedAt = 0L
 
     val isSessionActive: Boolean get() = sessionActive
 
@@ -41,6 +60,7 @@ class VoiceController(
     fun startSession(onUtterance: (String) -> Unit) {
         sessionGeneration++
         listenGeneration++
+        speakGeneration++
         sessionActive = true
         awaitingReply = false
         consecutiveErrors = 0
@@ -54,6 +74,7 @@ class VoiceController(
         awaitingReply = false
         sessionGeneration++
         listenGeneration++
+        speakGeneration++
         onUtteranceHandler = null
         stt.cancel()
         tts.stop()
@@ -69,12 +90,14 @@ class VoiceController(
             onStateChange("Reconhecimento de voz indisponivel neste dispositivo.")
             return
         }
+        listenStartedAt = now()
         onStateChange("A ouvir...")
         stt.startListening(
             onResult = { text ->
                 if (!sessionActive || session != sessionGeneration || listen != listenGeneration) {
                     // Stale result after cancel or session end.
                 } else {
+                    onTiming("stt", elapsedMs(listenStartedAt))
                     awaitingReply = true
                     consecutiveErrors = 0
                     onTranscript(text)
@@ -107,8 +130,8 @@ class VoiceController(
         listen: Int
     ) {
         when (code) {
-            SpeechRecognizer.ERROR_NO_MATCH,
-            SpeechRecognizer.ERROR_SPEECH_TIMEOUT -> {
+            ERROR_NO_MATCH,
+            ERROR_SPEECH_TIMEOUT -> {
                 if (consecutiveErrors >= MAX_SILENT_ERRORS) {
                     endSession("Sessao terminada por falta de fala.")
                     return
@@ -116,15 +139,15 @@ class VoiceController(
                 onStateChange("Nao percebi. Pode repetir.")
                 scheduleRestart(session, listen, 700L)
             }
-            SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS -> {
+            ERROR_INSUFFICIENT_PERMISSIONS -> {
                 endSession("Permissao de microfone necessaria.")
             }
-            SpeechRecognizer.ERROR_AUDIO,
-            SpeechRecognizer.ERROR_CLIENT,
-            SpeechRecognizer.ERROR_RECOGNIZER_BUSY,
-            SpeechRecognizer.ERROR_NETWORK,
-            SpeechRecognizer.ERROR_NETWORK_TIMEOUT,
-            SpeechRecognizer.ERROR_SERVER -> {
+            ERROR_AUDIO,
+            ERROR_CLIENT,
+            ERROR_RECOGNIZER_BUSY,
+            ERROR_NETWORK,
+            ERROR_NETWORK_TIMEOUT,
+            ERROR_SERVER -> {
                 if (consecutiveErrors >= MAX_TOTAL_ERRORS) {
                     endSession("Nao consegui usar o microfone. Sessao terminada.")
                     return
@@ -144,11 +167,11 @@ class VoiceController(
     }
 
     private fun scheduleRestart(session: Int, listen: Int, delayMs: Long) {
-        main.postDelayed({
+        scheduler.postDelayed(delayMs) {
             if (sessionActive && session == sessionGeneration && listen == listenGeneration) {
                 beginListening()
             }
-        }, delayMs)
+        }
     }
 
     private fun speakAndResume(text: String) {
@@ -159,13 +182,19 @@ class VoiceController(
         val session = sessionGeneration
         awaitingReply = true
         listenGeneration++
+        val speak = ++speakGeneration
+        tts.stop()
         onStateChange("A falar...")
+        speakStartedAt = now()
         tts.speak(text) {
-            main.post {
-                if (sessionActive && session == sessionGeneration && awaitingReply) {
-                    onStateChange("Pronto")
-                    beginListening()
+            scheduler.post {
+                if (!sessionActive || session != sessionGeneration || speak != speakGeneration) {
+                    return@post
                 }
+                onTiming("tts", elapsedMs(speakStartedAt))
+                awaitingReply = false
+                onStateChange("Pronto")
+                beginListening()
             }
         }
     }
@@ -175,9 +204,16 @@ class VoiceController(
             onStateChange("Pronto")
             return
         }
+        val speak = ++speakGeneration
+        tts.stop()
         onStateChange("A falar...")
+        speakStartedAt = now()
         tts.speak(text) {
-            main.post { onStateChange("Pronto") }
+            scheduler.post {
+                if (speak != speakGeneration) return@post
+                onTiming("tts", elapsedMs(speakStartedAt))
+                onStateChange("Pronto")
+            }
         }
     }
 
@@ -200,9 +236,11 @@ class VoiceController(
      * This is the user interrupting the assistant, not cancelling a request.
      */
     fun interruptSpeaking() {
+        speakGeneration++
         tts.stop()
         if (sessionActive) {
             awaitingReply = false
+            listenGeneration++
             beginListening()
         } else {
             onStateChange("Pronto")
@@ -216,6 +254,7 @@ class VoiceController(
     fun resumeAfterCancel() {
         if (sessionActive && awaitingReply) {
             awaitingReply = false
+            listenGeneration++
             onStateChange("Pedido cancelado. A ouvir...")
             beginListening()
         } else if (!sessionActive) {
@@ -227,12 +266,28 @@ class VoiceController(
         sessionActive = false
         sessionGeneration++
         listenGeneration++
+        speakGeneration++
         stt.destroy()
         tts.destroy()
     }
 
+    private fun elapsedMs(startedAt: Long): Long =
+        if (now() >= startedAt) (now() - startedAt) / 1_000_000L else 0L
+
     companion object {
         private const val MAX_SILENT_ERRORS = 3
         private const val MAX_TOTAL_ERRORS = 3
+
+        // Values from android.speech.SpeechRecognizer, duplicated so this
+        // class has no Android dependency in JVM tests.
+        private const val ERROR_NETWORK_TIMEOUT = 1
+        private const val ERROR_NETWORK = 2
+        private const val ERROR_AUDIO = 3
+        private const val ERROR_SERVER = 4
+        private const val ERROR_CLIENT = 5
+        private const val ERROR_SPEECH_TIMEOUT = 6
+        private const val ERROR_NO_MATCH = 7
+        private const val ERROR_RECOGNIZER_BUSY = 8
+        private const val ERROR_INSUFFICIENT_PERMISSIONS = 9
     }
 }

@@ -5,7 +5,9 @@ import android.app.AlertDialog
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.os.Bundle
+import android.os.SystemClock
 import android.provider.Settings
+import android.util.Log
 import android.text.InputType
 import android.view.inputmethod.EditorInfo
 import android.view.View
@@ -27,6 +29,12 @@ import com.kairo.android.api.ApiResult
 import com.kairo.android.api.ServerHealth
 import com.kairo.android.control.ActionDispatcher
 import com.kairo.android.control.ActionPolicy
+import com.kairo.android.control.ActionState
+import com.kairo.android.control.ActionStateMachine
+import com.kairo.android.control.Authorization
+import com.kairo.android.control.Confirmation
+import com.kairo.android.control.PendingAction
+import com.kairo.android.control.actions.AlarmTime
 import com.kairo.android.network.NetworkMonitor
 import com.kairo.android.ui.CoreOrbView
 import com.kairo.android.ui.OrbMode
@@ -40,14 +48,6 @@ data class BrainResult(
     val target: String,
     val message: String,
     val intent: String,
-    val repeat: Boolean = false
-)
-
-private data class PendingAction(
-    val action: String,
-    val target: String,
-    val message: String,
-    val fromVoice: Boolean,
     val repeat: Boolean = false
 )
 
@@ -73,12 +73,14 @@ class MainActivity : AppCompatActivity() {
     private val networkExecutor = Executors.newSingleThreadExecutor()
 
     private val historyLines = ArrayList<String>()
+    private val actions = ActionStateMachine()
     private var lastReply = ""
     private var processing = false
-    private var pendingConfirmation: PendingAction? = null
     private var awaitingMessageFor: String? = null
     private var pendingContactAction: PendingAction? = null
     private var pendingStartSession = false
+    private var actionJustFinished = false
+    private var networkStartedAt = 0L
 
     private val aiIntents = setOf(
         "CONVERSA",
@@ -122,7 +124,8 @@ class MainActivity : AppCompatActivity() {
                     input.setText(text)
                     input.setSelection(text.length)
                 }
-            }
+            },
+            onTiming = { stage, ms -> Log.d("KAIRO-TIMING", "$stage: ${ms}ms") }
         )
         voice.init()
 
@@ -202,16 +205,19 @@ class MainActivity : AppCompatActivity() {
         }
 
         if (ActionPolicy.isEndSessionCommand(clean)) {
-            pendingConfirmation = null
+            actions.reset()
             awaitingMessageFor = null
             pendingContactAction = null
+            actionJustFinished = false
             voice.endSession("Sessao terminada.")
             return
         }
 
         awaitingMessageFor?.let { recipient ->
             awaitingMessageFor = null
-            if (ActionPolicy.isNo(clean)) {
+            if (ActionPolicy.classifyConfirmation(clean) == Confirmation.NO) {
+                actions.cancel()
+                actionJustFinished = false
                 respond("Mensagem cancelada.")
             } else {
                 prepareConfirmation(
@@ -224,38 +230,74 @@ class MainActivity : AppCompatActivity() {
             return
         }
 
-        pendingConfirmation?.let { pending ->
-            if (ActionPolicy.isYes(clean)) {
-                pendingConfirmation = null
-                executeAndRespond(
-                    pending.action,
-                    pending.target,
-                    pending.message,
-                    pending.repeat
-                )
-                return
+        // Pending actions and confirmations are handled locally, never by
+        // the VPS, and a confirmation runs the action at most once.
+        val confirmation = ActionPolicy.classifyConfirmation(clean)
+        if (actions.hasPendingConfirmation()) {
+            when (confirmation) {
+                Confirmation.YES -> {
+                    when (val auth = actions.authorize()) {
+                        is Authorization.Confirmed -> {
+                            executeAndRespond(
+                                auth.pending.action,
+                                auth.pending.target,
+                                auth.pending.message,
+                                auth.pending.repeat
+                            )
+                        }
+                        is Authorization.Expired -> {
+                            actionJustFinished = false
+                            respond("A confirmacao expirou. Nao executei a acao.")
+                        }
+                        Authorization.Ignored -> {
+                            respond("Essa acao ja foi tratada.")
+                        }
+                    }
+                    return
+                }
+                Confirmation.NO -> {
+                    actions.cancel()
+                    actionJustFinished = false
+                    respond("Cancelado. Nao executei a acao.")
+                    return
+                }
+                Confirmation.NONE -> {
+                    // A different request replaces the pending confirmation.
+                    actions.clearPending()
+                }
             }
-            if (ActionPolicy.isNo(clean)) {
-                pendingConfirmation = null
-                respond("Cancelado.")
-                return
+        } else if (confirmation != Confirmation.NONE) {
+            // A repeated confirmation after completion, or a yes/no with no
+            // pending action, is answered locally and never executes again.
+            val hadOutcome = actions.hasRecentOutcome()
+            actions.acknowledgeOutcome()
+            actionJustFinished = false
+            if (hadOutcome) {
+                respond("Essa acao ja foi tratada.")
+            } else {
+                respond("Nao ha nenhuma acao pendente para confirmar.")
             }
-            // A different request replaces the pending confirmation.
-            pendingConfirmation = null
+            return
+        } else {
+            actions.acknowledgeOutcome()
         }
 
         appendHistory("Voce", clean)
         renderHistory()
+        val brainStarted = SystemClock.elapsedRealtime()
         val result = callBrain(clean)
+        Log.d("KAIRO-TIMING", "brain: ${SystemClock.elapsedRealtime() - brainStarted}ms")
 
         if (result.action.isNotEmpty()) {
             handleLocalAction(result)
             return
         }
         if (result.intent in aiIntents) {
-            requestAi(clean)
+            // A general question after an action starts a fresh topic.
+            requestAi(clean, newTopic = actionJustFinished)
             return
         }
+        actionJustFinished = false
         respond(result.text.ifBlank { getString(R.string.not_understood) })
     }
 
@@ -303,11 +345,21 @@ class MainActivity : AppCompatActivity() {
         fromVoice: Boolean,
         repeat: Boolean = false
     ) {
+        actionJustFinished = false
         if (action != "CALL" && action != "PREPARE_MESSAGE") {
             val question = when (action) {
                 "SET_ALARM" -> {
-                    val suffix = if (repeat) "todos os dias as $target" else "as $target"
-                    "Quer que eu crie o alarme $suffix?"
+                    val parsed = AlarmTime.parse(target)
+                    if (parsed == null) {
+                        respond("Nao consegui preparar: hora invalida.")
+                        return
+                    }
+                    when {
+                        AlarmTime.isPassedToday(parsed.first, parsed.second) ->
+                            "As $target ja passaram hoje. Quer que eu crie o alarme para amanha as $target?"
+                        repeat -> "Quer que eu crie o alarme todos os dias as $target?"
+                        else -> "Quer que eu crie o alarme as $target?"
+                    }
                 }
                 "CANCEL_ALARM" -> if (target == "todos") {
                     "Quer que eu cancele todos os alarmes criados pelo KAIRO?"
@@ -317,7 +369,17 @@ class MainActivity : AppCompatActivity() {
                 "REPEAT_ALARM" -> "Quer que eu repita o alarme das $target todos os dias?"
                 else -> "Confirma esta acao?"
             }
-            pendingConfirmation = PendingAction(action, target, message, fromVoice, repeat)
+            val pending = PendingAction(
+                action = action,
+                target = target,
+                message = message,
+                repeat = repeat,
+                fromVoice = fromVoice
+            )
+            if (!actions.prepare(pending) || !actions.awaitConfirmation()) {
+                respond("Nao consegui preparar a acao. Tente novamente.")
+                return
+            }
             respond(question)
             return
         }
@@ -327,7 +389,13 @@ class MainActivity : AppCompatActivity() {
             if (error.contains("permissao", ignoreCase = true) &&
                 !dispatcher.hasContactsPermission()
             ) {
-                pendingContactAction = PendingAction(action, target, message, fromVoice, repeat)
+                pendingContactAction = PendingAction(
+                    action = action,
+                    target = target,
+                    message = message,
+                    repeat = repeat,
+                    fromVoice = fromVoice
+                )
                 setStatus(getString(R.string.contacts_permission_needed))
                 ActivityCompat.requestPermissions(
                     this,
@@ -346,7 +414,17 @@ class MainActivity : AppCompatActivity() {
             val shown = if (message.length > 160) message.take(160) + "..." else message
             "Vou preparar uma mensagem para $number: $shown. Confirma?"
         }
-        pendingConfirmation = PendingAction(action, number, message, fromVoice, repeat)
+        val pending = PendingAction(
+            action = action,
+            target = number,
+            message = message,
+            repeat = repeat,
+            fromVoice = fromVoice
+        )
+        if (!actions.prepare(pending) || !actions.awaitConfirmation()) {
+            respond("Nao consegui preparar a acao. Tente novamente.")
+            return
+        }
         respond(question)
     }
 
@@ -357,15 +435,39 @@ class MainActivity : AppCompatActivity() {
         repeat: Boolean = false
     ) {
         if (!ActionPolicy.isAllowed(action)) {
+            if (actions.state == ActionState.EXECUTING ||
+                actions.state == ActionState.VERIFYING
+            ) {
+                actions.fail()
+            }
+            actionJustFinished = false
             respond("Nao posso executar essa acao.")
             return
         }
+        val started = SystemClock.elapsedRealtime()
         val execution = dispatcher.execute(action, target, message, repeat)
+        if (actions.state == ActionState.EXECUTING) actions.markVerifying()
         val reply = if (execution.isSuccess) {
+            if (actions.state == ActionState.EXECUTING ||
+                actions.state == ActionState.VERIFYING
+            ) {
+                actions.complete()
+            }
+            actionJustFinished = true
             execution.getOrNull() ?: "Feito."
         } else {
+            if (actions.state == ActionState.EXECUTING ||
+                actions.state == ActionState.VERIFYING
+            ) {
+                actions.fail()
+            }
+            actionJustFinished = false
             "Nao consegui, Senhor: ${execution.exceptionOrNull()?.message ?: "erro"}."
         }
+        Log.d(
+            "KAIRO-TIMING",
+            "action $action: ${SystemClock.elapsedRealtime() - started}ms"
+        )
         respond(reply)
     }
 
@@ -377,22 +479,33 @@ class MainActivity : AppCompatActivity() {
         voice.reply(reply)
     }
 
-    private fun requestAi(text: String) {
+    private fun requestAi(text: String, newTopic: Boolean = false) {
         if (!kairoAI.isConfigured() || !kairoAI.hasToken()) {
+            actionJustFinished = false
             respond(getString(R.string.ai_not_configured_reply))
             return
         }
-        val context = screenContextFor(text)
+        // Screen context is attached only when the user asks about the screen.
+        val context = if (newTopic) null else screenContextFor(text)
         if (!networkMonitor.isOnline()) {
-            kairoAI.deferChat(text, context)
+            kairoAI.deferChat(text, context, newTopic)
+            actionJustFinished = false
             setApiStatus(getString(R.string.api_offline))
             respond(getString(R.string.ai_offline_queued))
             return
         }
+        actionJustFinished = false
+        networkStartedAt = SystemClock.elapsedRealtime()
         startProcessing(getString(R.string.thinking))
         networkExecutor.execute {
-            val result = kairoAI.chat(text, context)
-            runOnUiThread { finishAi(result, autoRetry = false) }
+            val result = kairoAI.chat(text, context, newTopic)
+            runOnUiThread {
+                Log.d(
+                    "KAIRO-TIMING",
+                    "network: ${SystemClock.elapsedRealtime() - networkStartedAt}ms"
+                )
+                finishAi(result, autoRetry = false)
+            }
         }
     }
 
@@ -535,9 +648,10 @@ class MainActivity : AppCompatActivity() {
 
     private fun toggleSession() {
         if (voice.isSessionActive) {
-            pendingConfirmation = null
+            actions.reset()
             awaitingMessageFor = null
             pendingContactAction = null
+            actionJustFinished = false
             voice.endSession("Sessao terminada.")
             return
         }

@@ -18,6 +18,7 @@ import com.kairo.android.control.actions.MessagingLauncher
 import com.kairo.android.control.actions.SharedPrefsAlarmStorage
 import com.kairo.android.control.actions.TimeAction
 import com.kairo.android.control.permissions.PermissionGuard
+import com.kairo.android.control.permissions.PermissionPolicy
 
 class ActionDispatcher(context: Context) {
     private val registry = AppRegistry(context)
@@ -48,7 +49,7 @@ class ActionDispatcher(context: Context) {
             return Result.failure(Exception("acao nao permitida: $action"))
         }
         if (!guard.canExecute(action)) {
-            return Result.failure(Exception(missingPermissionMessage(action)))
+            return Result.failure(Exception(PermissionPolicy.missingMessage(action)))
         }
         return when (action) {
             "OPEN_APP" -> appLauncher.launch(target)
@@ -73,7 +74,7 @@ class ActionDispatcher(context: Context) {
                     ?: return Result.failure(Exception("hora invalida: $target"))
                 alarms.create(parsed.first, parsed.second, repeat)
             }
-            "LIST_ALARMS" -> alarms.list()
+            "LIST_ALARMS", "GET_ALARM_STATUS" -> alarms.list()
             "ALARM_REMAINING" -> alarms.remaining(target)
             "CANCEL_ALARM" -> alarms.cancel(target.ifBlank { "proximo" })
             "REPEAT_ALARM" -> alarms.repeat(target.ifBlank { "proximo" })
@@ -83,19 +84,11 @@ class ActionDispatcher(context: Context) {
 
     private fun performGlobal(globalAction: Int, successText: String): Result<String> {
         val service = KairoAccessibilityService.instance
-            ?: return Result.failure(Exception(missingPermissionMessage("GO_BACK")))
+            ?: return Result.failure(Exception(PermissionPolicy.missingMessage("GO_BACK")))
         return if (service.performGlobalActionSafe(globalAction)) {
             Result.success(successText)
         } else {
             Result.failure(Exception("o Android nao permitiu esta navegacao agora"))
         }
-    }
-
-    private fun missingPermissionMessage(action: String): String = when (action) {
-        "READ_SCREEN", "GO_BACK", "GO_HOME" ->
-            "o servico de acessibilidade nao esta ativo"
-        "READ_NOTIFICATIONS" ->
-            "o acesso as notificacoes nao esta ativo"
-        else -> "permissao em falta"
     }
 }

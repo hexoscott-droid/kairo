@@ -88,8 +88,12 @@ for t in ("ola", "bom dia", "obrigado", "como estas"):
 r = classify("compra-me um bilhete")
 assert r.intent == FORA_DE_ESCOPO
 
+# Natural confirmation phrase (also handled locally by the Android state machine).
+r = classify("faz isso")
+assert r.intent == CONFIRMACAO_SIM
+
 # Ambiguous
-for t in ("xyzabc", "faz isso", "aquilo"):
+for t in ("xyzabc", "aquilo", "talvez amanha"):
     r = classify(t)
     assert r.intent == AMBIGUA, f"{t!r}: got {r.intent}"
 
