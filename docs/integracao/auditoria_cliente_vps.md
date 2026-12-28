@@ -32,3 +32,11 @@ Data: 2026-12-28 · Ramo: `arena/d922e12f-kairo`
 cd /opt/kairo-api
 grep -nE 'app\.(get|post|use|listen)|Authorization|Bearer|req\.headers|trust proxy|HOST|PORT' index.js
 ```
+
+## Resultado do grep em `/opt/kairo-api/index.js` (2026-12-28)
+
+- Rotas existentes: **`GET /health`** e **`POST /api/chat`** (com `authenticate` e `chatLimiter`). **Não existe `/v1/news`.** A pesquisa de notícias não tem rota no servidor atual.
+- Autenticação: `Authorization: Bearer <token>`, validada pelo middleware `authenticate` (linha ~39).
+- Segurança: `helmet`, `express.json` com limite de 32 kb.
+- Bind: `HOST` por omissão é `127.0.0.1` (linha 15). A auditoria anterior apontava `0.0.0.0:3080`; confirmar a variável `HOST` no serviço `kairo-api` (sem mostrar valores de segredos).
+- Falta ver: corpo de `/api/chat` (linhas 16–155): campos aceites, formato da resposta, streaming, limites.
