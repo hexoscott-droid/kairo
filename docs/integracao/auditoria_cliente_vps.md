@@ -62,3 +62,13 @@ grep -nE 'app\.(get|post|use|listen)|Authorization|Bearer|req\.headers|trust pro
 - `POST https://3080-agrlrgekn5w5egxrbtjgpldyo4.instabox.tech/api/chat` com Bearer → **HTTP/2 200**, resposta do `gemma3:4b` em português. `ratelimit` ativo (20 / 300 s).
 - `https://kairoassistente.duckdns.org` → **não resolve** (DNS). Por resolver antes de usar como endereço fixo da app.
 - Nota de qualidade: a resposta usa "você"; o prompt de sistema pede pt-MZ. Ajustar o prompt é decisão para a fase de testes de conversa.
+
+## Ligação ao Android (commit 7188462)
+
+- **Roteamento:** só `AMBIGUA` (não reconhecido localmente) e `PESQUISA` (pergunta geral) vão à VPS, e só com servidor configurado. Comandos locais e `CONVERSA` ficam no telemóvel. Respostas de `PESQUISA` terminam com "Esta resposta vem do modelo, sem pesquisa na internet".
+- **Contexto enviado:** só as últimas 8 trocas da conversa e a mensagem atual. Não são enviadas memórias guardadas nem dados do dispositivo.
+- **Definições (ecrã "Servidor KAIRO"):** endereço (HTTPS obrigatório) e token. O token é guardado cifrado (AES-256-GCM, Android Keystore) e nunca volta a ser mostrado.
+- **Verificação:** "Verificar ligação" faz `GET /health`. O estado no ecrã principal só mostra "ligado" depois de uma verificação bem-sucedida. O token só é validado na primeira conversa.
+- **Permissões novas:** apenas `INTERNET`.
+- **Testes:** 65 testes Python OK (incluindo roteamento e erros). CI do commit 7188462: sucesso (compilação do APK, testes, assinatura).
+- **Por verificar no telemóvel:** toda a parte Android (ecrã, Keystore, `/health`, conversa real). A suite ADB T19 foi atualizada, porque com servidor configurado a entrada incompreensível passa a ser respondida pelo Gemma.
