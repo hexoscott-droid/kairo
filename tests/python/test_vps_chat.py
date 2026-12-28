@@ -283,5 +283,19 @@ class PromptContextTests(unittest.TestCase):
 
     def test_encurtar_sem_perder_frase_unica(self):
         from kairo_brain.pipeline import shorten_for_speech
-        self.assertEqual(shorten_for_speech("Sao 23:21, Senhor."), "Sao 23:21, Senhor.")
+        self.assertEqual(shorten_for_speech("Isso e verdade, Senhor."), "Isso e verdade, Senhor.")
         self.assertEqual(shorten_for_speech("Um. Dois. Tres."), "Um. Dois.")
+
+
+class TimeClaimGuardTests(unittest.TestCase):
+    """O modelo nao tem relogio: frases com uma hora inventada nao chegam a voz."""
+
+    def test_remove_hora_inventada(self):
+        from kairo_brain.pipeline import shorten_for_speech
+        out = shorten_for_speech("Olá! Atualmente são 16h33. Explico a energia solar.")
+        self.assertNotIn("16h33", out)
+        self.assertIn("energia solar", out)
+
+    def test_so_hora_inventada_vira_resposta_honesta(self):
+        from kairo_brain.pipeline import shorten_for_speech, TIME_FALLBACK
+        self.assertEqual(shorten_for_speech("Atualmente são 15:47."), TIME_FALLBACK)

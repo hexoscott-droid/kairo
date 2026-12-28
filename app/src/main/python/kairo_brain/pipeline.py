@@ -45,10 +45,19 @@ def context_prefix(now=None) -> str:
             f"Responde em no maximo duas frases.] ")
 
 
+# Frases que afirmam a hora atual (o modelo nao tem relogio): removidas.
+_TIME_CLAIM = re.compile(r"\b\d{1,2}\s*(?::|h)\s*\d{2}\b|\bsao\s+\d{1,2}\b|\batualmente\b.*\bhoras?\b",
+                         re.IGNORECASE)
+TIME_FALLBACK = "Nao tenho a hora certa neste momento, Senhor. Pergunte-me que horas sao."
+
+
 def shorten_for_speech(reply: str) -> str:
-    """Limita a resposta a duas frases e a 400 caracteres (leitura por voz)."""
+    """Limita a resposta a duas frases e a 400 caracteres (leitura por voz).
+    Remove frases que afirmam uma hora (a hora certa vem sempre do telemovel)."""
     text = " ".join((reply or "").split())
-    parts = re.split(r"(?<=[.!?])\s+", text)
+    parts = [p for p in re.split(r"(?<=[.!?])\s+", text) if p and not _TIME_CLAIM.search(p)]
+    if not parts and text:
+        return TIME_FALLBACK
     out = " ".join(parts[:SPOKEN_MAX_SENTENCES]).strip()
     if len(out) > SPOKEN_MAX_CHARS:
         out = out[:SPOKEN_MAX_CHARS].rsplit(" ", 1)[0].rstrip(",;:") + "."
