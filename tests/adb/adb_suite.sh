@@ -64,7 +64,7 @@ run_case() {
       printf '%s' "$said" | grep -Eiq "$expect_text" || status="FALHOU"
     fi
   fi
-  printf '%s|%s|%s|%s|%s|%s|%s\n' "$id" "$desc" "$text" "$expect" "$kind" "$status" "$said" >> "$RESULTS"
+  printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$id" "$desc" "$text" "$expect" "$kind" "$status" "$said" >> "$RESULTS"
   printf '%-4s %-8s %-38s tipo=%-22s texto=%s\n' "$id" "$status" "$text" "$kind" "$said"
 }
 
@@ -73,7 +73,7 @@ echo "Notificacoes ativas para o KAIRO: $([ "$NOTIF_OK" -gt 0 ] && echo sim || e
 echo
 
 # --- Informacao local
-run_case T01 "que horas sao" "SPEAK" "hora" "hora"
+run_case T01 "que horas sao" "SPEAK" "hora" "^Sao [0-9]{1,2}:[0-9]{2}"
 run_case T02 "que dia e hoje" "SPEAK" "data"
 run_case T03 "quanta bateria tenho" "SPEAK" "bateria" "bateria"
 
@@ -93,7 +93,8 @@ run_case T09 "le as minhas notificacoes do whatsapp" "SPEAK" "notificacoes (sem 
 run_case T10 "envia mensagem para 853665738 por sms: teste adb" "ASK_CONFIRMATION" "mensagem: pede confirmacao" "SMS"
 run_case T11 "nao" "SPEAK" "mensagem: cancelar nao envia" "Cancelado"
 run_case T12 "envia mensagem para 853665738 por sms: teste adb" "ASK_CONFIRMATION" "mensagem: nova tentativa"
-run_case T13 "sim" "SPEAK_AND_ACT|SPEAK|ERROR" "mensagem: confirmar prepara a app de SMS" "Preparei a mensagem"
+# O cerebro devolve SPEAK_AND_ACT; o MainActivity executa a acao e devolve SPEAK (ou ERROR).
+run_case T13 "sim" "SPEAK" "mensagem: confirmar prepara a app de SMS" "^Preparei a mensagem"
 
 # --- Chamadas (com 1 SIM: confirmacao; com 2 SIM: pergunta qual)
 run_case T14 "liga para 853665738" "ASK_CONFIRMATION|ASK_CLARIFICATION" "chamada: pede SIM/confirmacao" "SIM|Confirma"
@@ -125,9 +126,9 @@ fi
   echo
   echo "| Caso | Descricao | Texto | Tipo esperado | Tipo obtido | Resultado | Resposta do KAIRO |"
   echo "|---|---|---|---|---|---|---|"
-  awk -F'|' '{printf "| %s | %s | %s | %s | %s | %s | %s |\n", $1,$2,$3,$4,$5,$6,$7}' "$RESULTS"
+  awk -F'\t' '{for(i=1;i<=7;i++){gsub(/\|/,"\\|",$i)}; printf "| %s | %s | %s | %s | %s | %s | %s |\n", $1,$2,$3,$4,$5,$6,$7}' "$RESULTS"
   echo
-  total=$(wc -l < "$RESULTS"); ok=$(grep -c '|OK$' "$RESULTS")
+  total=$(wc -l < "$RESULTS"); ok=$(awk -F'\t' '$6=="OK"{n++} END{print n+0}' "$RESULTS")
   echo "**Total: $ok/$total OK.** Casos que dependem de acessos do utilizador (notificacoes, SIM, servidor) devem ser verificados manualmente (ver manual_checklist.md)."
 } > "$REPORT"
 
