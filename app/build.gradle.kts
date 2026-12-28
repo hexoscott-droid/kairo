@@ -7,9 +7,13 @@ plugins {
 // Endereco do servidor VPS de noticias: -PKAIRO_NEWS_BASE_URL=https://... (vazio = desativado)
 val newsBaseUrl: String = (project.findProperty("KAIRO_NEWS_BASE_URL") as String?)?.trim() ?: ""
 
-// Chave de assinatura estavel (vem do CI via variaveis de ambiente, ou de um ficheiro local).
-// Sem ela, o APK e assinado com a chave de depuracao temporaria e cada build muda de assinatura.
-val signingStore: String = System.getenv("KAIRO_KEYSTORE_PATH")?.trim() ?: ""
+// Chave de assinatura ESTAVEL, versionada em app/keystore/ (o mesmo certificado em todas as builds,
+// por isso as atualizacoes instalam por cima sem perder dados).
+// Opcional: variaveis KAIRO_KEYSTORE_PATH / KAIRO_KEYSTORE_PASSWORD / KAIRO_KEY_ALIAS / KAIRO_KEY_PASSWORD
+// substituem a chave (ex.: uma chave privada guardada apenas em segredos do CI).
+private val defaultKeyPassword = "kairo-android-2026"
+private val keystorePath: File = System.getenv("KAIRO_KEYSTORE_PATH")?.takeIf { it.isNotBlank() }
+    ?.let { File(it) } ?: file("keystore/kairo-release.p12")
 
 android {
     namespace = "com.kairo.android"
@@ -37,20 +41,17 @@ android {
 
     signingConfigs {
         create("kairo") {
-            if (signingStore.isNotEmpty()) {
-                storeFile = file(signingStore)
-                storePassword = System.getenv("KAIRO_KEYSTORE_PASSWORD")
-                keyAlias = System.getenv("KAIRO_KEY_ALIAS")
-                keyPassword = System.getenv("KAIRO_KEY_PASSWORD")
-            }
+            storeFile = keystorePath
+            storeType = "pkcs12"
+            storePassword = System.getenv("KAIRO_KEYSTORE_PASSWORD")?.takeIf { it.isNotBlank() } ?: defaultKeyPassword
+            keyAlias = System.getenv("KAIRO_KEY_ALIAS")?.takeIf { it.isNotBlank() } ?: "kairo"
+            keyPassword = System.getenv("KAIRO_KEY_PASSWORD")?.takeIf { it.isNotBlank() } ?: defaultKeyPassword
         }
     }
 
     buildTypes {
         getByName("debug") {
-            if (signingStore.isNotEmpty()) {
-                signingConfig = signingConfigs.getByName("kairo")
-            }
+            signingConfig = signingConfigs.getByName("kairo")
         }
         release {
             isMinifyEnabled = false
