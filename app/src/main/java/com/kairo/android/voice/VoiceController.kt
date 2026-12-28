@@ -34,9 +34,14 @@ class VoiceController(
             onResult = { text ->
                 onTranscript(text)
                 onStateChange("A pensar...")
-                val (kind, reply) = brainHandler(text)
-                onReply("[$kind] $reply")
-                speak(reply)
+                // o cerebro pode chamar servicos de rede (noticias): nunca na thread principal
+                Thread {
+                    val (kind, reply) = brainHandler(text)
+                    main.post {
+                        onReply("[$kind] $reply")
+                        speak(reply)
+                    }
+                }.start()
             },
             onError = { err -> onStateChange("Erro STT: $err") },
             onPartial = { p -> onStateChange("A ouvir: $p") }

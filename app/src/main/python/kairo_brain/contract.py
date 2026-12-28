@@ -56,6 +56,12 @@ class AskClarification:
 
 
 @dataclass(frozen=True)
+class AskConfirmation:
+    """Pede confirmacao antes de uma acao real (envio, chamada)."""
+    question: str
+
+
+@dataclass(frozen=True)
 class NeedsPermission:
     """Acao requer permissao que o utilizador ainda nao concedeu."""
     permission: str
@@ -83,6 +89,7 @@ BrainOutput = Union[
     SpeakAndAct,
     Act,
     AskClarification,
+    AskConfirmation,
     NeedsPermission,
     Refuse,
     Error,
@@ -100,6 +107,7 @@ def output_kind(output: BrainOutput) -> str:
         SpeakAndAct: "SPEAK_AND_ACT",
         Act: "ACT",
         AskClarification: "ASK_CLARIFICATION",
+        AskConfirmation: "ASK_CONFIRMATION",
         NeedsPermission: "NEEDS_PERMISSION",
         Refuse: "REFUSE",
         Error: "ERROR",

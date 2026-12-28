@@ -4,9 +4,16 @@ plugins {
     id("com.chaquo.python")
 }
 
+// Endereco do servidor VPS de noticias: -PKAIRO_NEWS_BASE_URL=https://... (vazio = desativado)
+val newsBaseUrl: String = (project.findProperty("KAIRO_NEWS_BASE_URL") as String?)?.trim() ?: ""
+
 android {
     namespace = "com.kairo.android"
     compileSdk = 34
+
+    buildFeatures {
+        buildConfig = true
+    }
 
     defaultConfig {
         applicationId = "com.kairo.android"
@@ -18,6 +25,9 @@ android {
         ndk {
             abiFilters += listOf("arm64-v8a")
         }
+
+        // Endereco do servidor VPS de noticias (vazio = desativado). Ver newsBaseUrl acima.
+        buildConfigField("String", "NEWS_BASE_URL", "\"" + newsBaseUrl + "\"")
     }
 
     buildTypes {
